@@ -1,0 +1,18 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "dbulia"
+            }
+        ],
+        "Category": "Multimedia",
+        "Description": "Управление и отображение треков Яндекс Музыки",
+        "Icon": "media-playback-start",
+        "Id": "com.dbulia.yandexmusic",
+        "License": "GPL-2.0-or-later",
+        "Name": "Яндекс Музыка",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

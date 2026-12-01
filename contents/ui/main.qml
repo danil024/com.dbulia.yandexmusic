@@ -1,0 +1,233 @@
+import QtQuick
+import QtQuick.Layouts
+
+import org.kde.plasma.core as PlasmaCore
+import org.kde.plasma.plasmoid
+import org.kde.plasma.plasma5support as Plasma5Support
+import org.kde.kirigami as Kirigami
+
+PlasmoidItem {
+    id: root
+
+    Plasmoid.backgroundHints: PlasmaCore.Types.NoBackground
+    Plasmoid.title: Plasmoid.configuration.title || "Яндекс Музыка"
+
+    preferredRepresentation: Plasmoid.formFactor === PlasmaCore.Types.Planar ? fullRepresentation : compactRepresentation
+
+    property bool playerActive: false
+    property bool hasToken: false
+    property string playbackStatus: "Stopped"
+    property string trackTitle: ""
+    property string trackArtist: ""
+    property string trackAlbum: ""
+    property string artUrl: ""
+    property real lengthUs: 0
+    property real positionUs: 0
+    property real volume: 1.0
+    property real prevVolume: 1.0
+    property bool isLiked: false
+    property string playMode: "sequential"
+    property string statusMsg: ""
+    property var recentArtists: []
+    property var collections: [{ id: "likes", title: "Мне нравится", count: 0 }]
+    property var collectionTracks: []
+    property bool collectionDrawerOpen: false
+    property int moodIndex: 0
+    property int reloadSeq: 0
+
+    readonly property var moods: [
+        { label: "Моя волна", station: "user:onyourwave", color: "#fa2d48" },
+        { label: "Бодрое", station: "mood:energetic", color: "#ff9f0a" },
+        { label: "Весёлое", station: "mood:happy", color: "#ffd60a" },
+        { label: "Спокойное", station: "mood:calm", color: "#64d2ff" },
+        { label: "Грустное", station: "mood:sad", color: "#5e5ce6" },
+        { label: "Эпичное", station: "mood:epic", color: "#bf5af2" },
+        { label: "Рабочее", station: "activity:work", color: "#30d158" },
+        { label: "Тренировка", station: "activity:workout", color: "#ff453a" }
+    ]
+
+    readonly property string scriptPath: Qt.resolvedUrl("../scripts/ymusic.py").toString().replace(/^file:\/\//, "")
+
+    function formatTime(us) {
+        var totalSec = Math.max(0, Math.floor(us / 1000000));
+        var mins = Math.floor(totalSec / 60);
+        var secs = totalSec % 60;
+        return mins + ":" + (secs < 10 ? "0" + secs : secs);
+    }
+
+    function runScript(args) {
+        var cmd = "python3 \"" + scriptPath + "\"";
+        var tok = (Plasmoid.configuration.yandexToken || "").trim().replace(/"/g, "");
+        var dlDir = (Plasmoid.configuration.downloadDir || "~/Music/YandexMusic").trim().replace(/"/g, "");
+        if (tok.length > 0) {
+            cmd += " --token \"" + tok + "\"";
+        }
+        if (dlDir.length > 0) {
+            cmd += " --download-dir \"" + dlDir + "\"";
+        }
+        if (args) {
+            cmd += " " + args;
+        }
+        executable.connectSource(cmd);
+    }
+
+    function refresh() {
+        runScript("");
+    }
+
+    function sendAction(action, value) {
+        var args = "--action " + action;
+        if (value !== undefined && value !== null) {
+            args += " --value " + value;
+        }
+        runScript(args);
+    }
+
+    function triggerStationSwitch() {
+        stationSwitchTimer.restart();
+    }
+
+    function reloadUi() {
+        root.reloadSeq += 1;
+        if (fullRepresentationItem) {
+            fullRepresentationItem.reloadNow();
+        }
+        root.refresh();
+    }
+
+    Plasma5Support.DataSource {
+        id: executable
+        engine: "executable"
+        connectedSources: []
+
+        onNewData: (sourceName, data) => {
+            var stdout = data["stdout"] || "";
+            executable.disconnectSource(sourceName);
+
+            if (stdout.trim().length > 0) {
+                try {
+                    var parsed = JSON.parse(stdout);
+                    root.playerActive = !!parsed.active;
+                    root.hasToken = !!parsed.hasToken;
+                    root.playbackStatus = parsed.status || "Stopped";
+                    root.trackTitle = parsed.title || "";
+                    root.trackArtist = parsed.artist || "";
+                    root.trackAlbum = parsed.album || "";
+                    root.artUrl = parsed.artUrl || "";
+                    root.lengthUs = parsed.lengthUs || 0;
+                    root.positionUs = parsed.positionUs || 0;
+                    if (parsed.volume !== undefined) {
+                        root.volume = parsed.volume;
+                    }
+                    if (parsed.liked !== undefined) {
+                        root.isLiked = !!parsed.liked;
+                    }
+                    if (parsed.playMode) {
+                        root.playMode = parsed.playMode;
+                    }
+                    if (parsed.recentArtists !== undefined) {
+                        root.recentArtists = parsed.recentArtists;
+                    }
+                    if (parsed.collections !== undefined && parsed.collections.length > 0) {
+                        root.collections = parsed.collections;
+                    }
+                    if (parsed.collectionTracks !== undefined) {
+                        root.collectionTracks = parsed.collectionTracks;
+                        root.collectionDrawerOpen = true;
+                    }
+                    if (parsed.message && parsed.message.length > 0) {
+                        root.statusMsg = parsed.message;
+                        msgClearTimer.restart();
+                    }
+                } catch (e) {
+                }
+            }
+        }
+    }
+
+    Timer {
+        id: msgClearTimer
+        interval: 4000
+        repeat: false
+        onTriggered: root.statusMsg = ""
+    }
+
+    Timer {
+        id: stationSwitchTimer
+        interval: 250
+        repeat: false
+        onTriggered: root.sendAction("station", root.moods[root.moodIndex].station)
+    }
+
+    Timer {
+        id: pollTimer
+        interval: 2000
+        running: true
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: root.refresh()
+    }
+
+    Timer {
+        id: tickTimer
+        interval: 1000
+        running: root.playerActive && root.playbackStatus === "Playing" && root.lengthUs > 0
+        repeat: true
+        onTriggered: {
+            if (root.positionUs + 1000000 < root.lengthUs) {
+                root.positionUs += 1000000;
+            } else {
+                root.positionUs = root.lengthUs;
+                root.refresh();
+            }
+        }
+    }
+
+    toolTipMainText: root.playerActive && root.trackTitle ? root.trackTitle : root.Plasmoid.title
+    toolTipSubText: root.playerActive && root.trackArtist ? root.trackArtist : "Яндекс Музыка"
+
+    Plasmoid.contextualActions: [
+        PlasmaCore.Action {
+            text: "Обновить плазмоид"
+            icon.name: "view-refresh"
+            onTriggered: root.reloadUi()
+        },
+        PlasmaCore.Action {
+            text: "Открыть Яндекс Музыку"
+            icon.name: "internet-web-browser"
+            onTriggered: root.sendAction("open")
+        }
+    ]
+
+    compactRepresentation: MouseArea {
+        implicitWidth: Kirigami.Units.iconSizes.medium
+        implicitHeight: Kirigami.Units.iconSizes.medium
+        onClicked: root.expanded = !root.expanded
+
+        Kirigami.Icon {
+            anchors.fill: parent
+            source: root.playbackStatus === "Playing" ? "media-playback-start" : "multimedia-player"
+        }
+    }
+
+    fullRepresentation: Item {
+        id: viewHolder
+        Layout.minimumWidth: Kirigami.Units.gridUnit * 16
+        Layout.minimumHeight: Kirigami.Units.gridUnit * 4.5
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 38
+        Layout.preferredHeight: Kirigami.Units.gridUnit * 6.2
+
+        function reloadNow() {
+            viewLoader.setSource(Qt.resolvedUrl("PlayerView.qml") + "?v=" + root.reloadSeq, {
+                "rootItem": root,
+                "reloadSeq": root.reloadSeq
+            });
+        }
+
+        Loader {
+            id: viewLoader
+            anchors.fill: parent
+            Component.onCompleted: viewHolder.reloadNow()
+        }
+    }
+}

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+      http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+    <kcfgfile name=""/>
+    <group name="General">
+        <entry name="title" type="String">
+            <default>Яндекс Музыка</default>
+        </entry>
+        <entry name="showTitle" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="showCover" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="showAlbum" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="showProgress" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="showVolume" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="showMoodWheel" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="showSidebar" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="yandexToken" type="String">
+            <default></default>
+        </entry>
+        <entry name="downloadDir" type="String">
+            <default>~/Music/YandexMusic</default>
+        </entry>
+        <entry name="autoScale" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="manualScale" type="Int">
+            <default>100</default>
+        </entry>
+        <entry name="accentColor" type="String">
+            <default>#fa2d48</default>
+        </entry>
+    </group>
+</kcfg>
