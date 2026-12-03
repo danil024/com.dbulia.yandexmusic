@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import xml.etree.ElementTree as ET
 
 CACHE_DIR = os.path.expanduser("~/.cache/com.dbulia.yandexmusic")
 STATE_FILE = os.path.join(CACHE_DIR, "state.json")
+LOCK_FILE = os.path.join(CACHE_DIR, "state.lock")
 MPV_SOCKS = [
     f"/tmp/ymusic_mpv_{os.getuid()}_0.sock",
     f"/tmp/ymusic_mpv_{os.getuid()}_1.sock",
@@ -60,6 +62,39 @@ def save_state(state: dict) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False)
         os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+
+
+def acquire_state_lock(wait: float = 0.0):
+    deadline = time.time() + max(0.0, wait)
+    while True:
+        handle = None
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            handle = open(LOCK_FILE, "w")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return handle
+        except Exception:
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.05)
+
+
+def release_state_lock(handle) -> None:
+    if handle is None:
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        handle.close()
     except Exception:
         pass
 
@@ -173,6 +208,63 @@ def ym_request(path: str, token: str, method: str = "GET", data: dict | None = N
             return json.loads(resp.read().decode("utf-8"))
     except Exception:
         return None
+
+
+def send_rotor_feedback(
+    token: str,
+    station: str,
+    feedback_type: str,
+    batch_id: str | None = None,
+    track_id: str | None = None,
+    from_: str | None = None,
+    total_played_seconds: float | None = None,
+) -> None:
+    if not station:
+        return
+    path = f"/rotor/station/{urllib.parse.quote(station, safe=':')}/feedback"
+    if batch_id:
+        path += "?" + urllib.parse.urlencode({"batch-id": batch_id})
+    payload = {
+        "type": feedback_type,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    if track_id:
+        payload["trackId"] = str(track_id)
+    if from_:
+        payload["from"] = from_
+    if total_played_seconds is not None:
+        payload["totalPlayedSeconds"] = int(max(0, total_played_seconds))
+    ym_request(path, token, method="POST", json_body=payload)
+
+
+def radio_started_from(state: dict) -> str:
+    uid = str(state.get("uid") or "")
+    return f"mobile-radio-user-{uid}" if uid else "mobile-radio-user"
+
+
+def send_transition_feedback(token: str, state: dict, queue: list, prev_idx: int | None) -> None:
+    if prev_idx is None or not (0 <= prev_idx < len(queue)):
+        return
+    if str(state.get("station", "")).startswith("collection:"):
+        return
+    rotor_station = str(state.get("rotorStation") or "")
+    if not rotor_station:
+        return
+    prev_track = queue[prev_idx]
+    batch_id = str(prev_track.get("batchId") or "")
+    if not batch_id:
+        return
+    played = float(mpv_prop("time-pos", 0.0) or 0.0)
+    duration = float(mpv_prop("duration", 0.0) or (prev_track.get("durationMs", 0) / 1000.0))
+    finished = duration > 5.0 and played >= duration - 5.0
+    send_rotor_feedback(
+        token,
+        rotor_station,
+        "trackFinished" if finished else "skip",
+        batch_id=batch_id,
+        track_id=prev_track.get("id"),
+        total_played_seconds=played,
+    )
 
 
 def get_uid(token: str, state: dict) -> str | None:
@@ -289,32 +381,47 @@ def fetch_collection_tracks(token: str, uid: str, col_id: str) -> list[dict]:
     return tracks
 
 
-def fetch_station_tracks(token: str, station: str, last_track_id: str | None = None) -> list[dict]:
+def fetch_station_tracks(
+    token: str,
+    station: str,
+    last_track_id: str | None = None,
+    apply_settings: bool = False,
+) -> tuple[list[dict], str, str]:
     target_station = station
     if station in MOOD_ENERGY_MAP:
         target_station = "user:onyourwave"
-        ym_request(
-            "/rotor/station/user:onyourwave/settings2",
-            token,
-            method="POST",
-            json_body={"moodEnergy": MOOD_ENERGY_MAP[station], "diversity": "default"},
-        )
+        if apply_settings:
+            ym_request(
+                "/rotor/station/user:onyourwave/settings2",
+                token,
+                method="POST",
+                json_body={"moodEnergy": MOOD_ENERGY_MAP[station], "diversity": "default"},
+            )
 
-    path = f"/rotor/station/{urllib.parse.quote(target_station, safe=':')}/tracks?settings2=true"
-    if last_track_id:
-        path += f"&queue={urllib.parse.quote(str(last_track_id))}"
-    res = ym_request(path, token)
+    def request_tracks(station_id: str) -> dict | None:
+        path = f"/rotor/station/{urllib.parse.quote(station_id, safe=':')}/tracks?settings2=true"
+        if last_track_id:
+            path += f"&queue={urllib.parse.quote(str(last_track_id))}"
+        return ym_request(path, token)
+
+    res = request_tracks(target_station)
     if (not res or not res.get("result", {}).get("sequence")) and target_station != "user:onyourwave":
-        res = ym_request("/rotor/station/user:onyourwave/tracks?settings2=true", token)
+        target_station = "user:onyourwave"
+        res = request_tracks(target_station)
     if not res:
-        return []
-    seq = res.get("result", {}).get("sequence", [])
+        return [], "", target_station
+
+    result = res.get("result", {}) or {}
+    seq = result.get("sequence", []) or []
+    batch_id = str(result.get("batchId", "") or "")
     tracks = []
+    seen_ids = set()
     for item in seq:
         t = item.get("track") or {}
         tid = str(t.get("id", ""))
-        if not tid:
+        if not tid or tid in seen_ids:
             continue
+        seen_ids.add(tid)
         artists = ", ".join(a.get("name", "") for a in t.get("artists", []) if a.get("name"))
         albums = t.get("albums") or []
         album = albums[0].get("title", "") if albums else ""
@@ -327,8 +434,9 @@ def fetch_station_tracks(token: str, station: str, last_track_id: str | None = N
             "album": album,
             "artUrl": art_url,
             "durationMs": int(t.get("durationMs", 0) or 0),
+            "batchId": batch_id,
         })
-    return tracks
+    return tracks, batch_id, target_station
 
 
 def play_track_at(token: str, state: dict, idx: int, record_history: bool = True) -> str:
@@ -336,20 +444,46 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
     if not queue:
         return "Очередь пуста"
     prev_idx = state.get("index")
+    feedback_sent = False
     if idx < 0:
         idx = 0
     if idx >= len(queue):
         if str(state.get("station", "")).startswith("collection:"):
             idx = 0
         else:
+            send_transition_feedback(token, state, queue, prev_idx)
+            feedback_sent = True
+            station = state.get("station", "user:onyourwave")
             last_id = queue[-1].get("id") if queue else None
-            more = fetch_station_tracks(token, state.get("station", "user:onyourwave"), last_id)
-            if more:
-                queue.extend(more)
-                state["queue"] = queue[-40:]
-                idx = len(state["queue"]) - len(more)
-            else:
-                idx = 0
+            more, _batch_id, used_station = fetch_station_tracks(token, station, last_id)
+            existing = {str(t.get("id")) for t in queue}
+            fresh = []
+            for t in more:
+                tid = str(t.get("id"))
+                if tid and tid not in existing:
+                    existing.add(tid)
+                    fresh.append(t)
+            if not fresh and more:
+                more, _batch_id, used_station = fetch_station_tracks(token, station, more[-1].get("id"))
+                existing = {str(t.get("id")) for t in queue}
+                fresh = []
+                for t in more:
+                    tid = str(t.get("id"))
+                    if tid and tid not in existing:
+                        existing.add(tid)
+                        fresh.append(t)
+            if not fresh:
+                return "Не удалось продолжить волну"
+            if used_station:
+                state["rotorStation"] = used_station
+            new_idx = len(queue)
+            queue.extend(fresh)
+            if len(queue) > 200:
+                drop = len(queue) - 200
+                queue = queue[drop:]
+                new_idx -= drop
+            state["queue"] = queue
+            idx = max(0, new_idx)
 
     track = state["queue"][idx]
     stream_url = get_track_mp3_url(token, track["id"])
@@ -358,6 +492,11 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
 
     if not ensure_mpv(state.get("volume", 0.7)):
         return "Не удалось запустить mpv"
+
+    is_collection = str(state.get("station", "")).startswith("collection:")
+    rotor_station = str(state.get("rotorStation") or "")
+    if not feedback_sent and prev_idx is not None and prev_idx != idx:
+        send_transition_feedback(token, state, state["queue"], prev_idx)
 
     if record_history and prev_idx is not None and prev_idx != idx and 0 <= prev_idx < len(state["queue"]):
         hist = state.get("history", [])
@@ -409,6 +548,15 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
     state["wantPlay"] = True
     state["stopped"] = False
     state["currentTrack"] = track
+
+    if not is_collection and rotor_station and track.get("batchId"):
+        send_rotor_feedback(
+            token,
+            rotor_station,
+            "trackStarted",
+            batch_id=str(track.get("batchId")),
+            track_id=track.get("id"),
+        )
 
     recent = state.get("recentArtists", [])
     main_artist = track.get("artist", "").split(",")[0].strip()
@@ -486,15 +634,35 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
     in_fade_guard = (now - float(state.get("crossfadeGuardTs", 0) or 0)) < 5.0
     near_end = (dur_sec > 10.0) and (pos_sec > 0.0) and ((float(dur_sec) - float(pos_sec)) <= 3.2)
 
-    if allow_auto_advance and not seeking and not in_seek_guard and not in_fade_guard and state.get("wantPlay") and not state.get("stopped") and (idle is True or eof is True or near_end) and state.get("queue"):
-        err = advance_track(token, state)
-        if err and not extra_msg:
-            extra_msg = err
-        track = state.get("currentTrack") or track
-        idle = mpv_prop("idle-active", True)
-        paused = mpv_prop("pause", True)
-        pos_sec = mpv_prop("time-pos", 0.0) or 0.0
-        dur_sec = mpv_prop("duration", 0.0) or (track.get("durationMs", 0) / 1000.0)
+    if allow_auto_advance:
+        lock = acquire_state_lock()
+        if lock is not None:
+            try:
+                fresh = load_state()
+                state.clear()
+                state.update(fresh)
+                track = state.get("currentTrack") or track
+                idle = mpv_prop("idle-active", True)
+                eof = mpv_prop("eof-reached", False)
+                seeking = mpv_prop("seeking", False)
+                paused = mpv_prop("pause", True)
+                pos_sec = mpv_prop("time-pos", 0.0) or 0.0
+                dur_sec = mpv_prop("duration", 0.0) or (track.get("durationMs", 0) / 1000.0)
+                now = time.time()
+                in_seek_guard = (now - float(state.get("seekGuardTs", 0) or 0)) < 3.0
+                in_fade_guard = (now - float(state.get("crossfadeGuardTs", 0) or 0)) < 5.0
+                near_end = (dur_sec > 10.0) and (pos_sec > 0.0) and ((float(dur_sec) - float(pos_sec)) <= 3.2)
+                if not seeking and not in_seek_guard and not in_fade_guard and state.get("wantPlay") and not state.get("stopped") and (idle is True or eof is True or near_end) and state.get("queue"):
+                    err = advance_track(token, state)
+                    if err and not extra_msg:
+                        extra_msg = err
+                    track = state.get("currentTrack") or track
+                    idle = mpv_prop("idle-active", True)
+                    paused = mpv_prop("pause", True)
+                    pos_sec = mpv_prop("time-pos", 0.0) or 0.0
+                    dur_sec = mpv_prop("duration", 0.0) or (track.get("durationMs", 0) / 1000.0)
+            finally:
+                release_state_lock(lock)
 
     if state.get("stopped") or not track:
         status = "Stopped"
@@ -579,19 +747,34 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         if not tracks:
             return "Список пуст"
         state["station"] = f"collection:{col_id}"
+        state["rotorStation"] = ""
         state["queue"] = tracks
         state["index"] = max(0, min(len(tracks) - 1, idx))
+        state["history"] = []
         save_state(state)
         return play_track_at(token, state, state["index"])
 
     if action == "station" and value:
-        state["station"] = value
-        tracks = fetch_station_tracks(token, value)
+        if value == state.get("station") and state.get("queue"):
+            if state.get("stopped") or mpv_prop("idle-active", True) is True:
+                return play_track_at(token, state, state.get("index", 0))
+            return ""
+        tracks, batch_id, used_station = fetch_station_tracks(token, value, apply_settings=True)
         if not tracks:
             return "Не удалось загрузить волну (проверь токен)"
+        state["station"] = value
+        state["rotorStation"] = used_station
         state["queue"] = tracks
         state["index"] = 0
+        state["history"] = []
         save_state(state)
+        send_rotor_feedback(
+            token,
+            used_station,
+            "radioStarted",
+            batch_id=batch_id,
+            from_=radio_started_from(state),
+        )
         return play_track_at(token, state, 0)
 
     if action == "collection" and value:
@@ -602,8 +785,10 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         if not tracks:
             return "Коллекция пуста или недоступна"
         state["station"] = f"collection:{value}"
+        state["rotorStation"] = ""
         state["queue"] = tracks
         state["index"] = 0
+        state["history"] = []
         save_state(state)
         return play_track_at(token, state, 0)
 
@@ -620,23 +805,40 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         if not aid:
             return "Артист не найден"
         st_id = f"artist:{aid}"
-        state["station"] = st_id
-        tracks = fetch_station_tracks(token, st_id)
+        tracks, batch_id, used_station = fetch_station_tracks(token, st_id, apply_settings=True)
         if not tracks:
             return "Волна по артисту недоступна"
+        state["station"] = st_id
+        state["rotorStation"] = used_station
         state["queue"] = tracks
         state["index"] = 0
+        state["history"] = []
         save_state(state)
+        send_rotor_feedback(
+            token,
+            used_station,
+            "radioStarted",
+            batch_id=batch_id,
+            from_=radio_started_from(state),
+        )
         return play_track_at(token, state, 0)
 
     if action == "play":
         if state.get("stopped") or mpv_prop("idle-active", True) is True or not state.get("queue"):
             if not state.get("queue"):
-                tracks = fetch_station_tracks(token, station)
+                tracks, batch_id, used_station = fetch_station_tracks(token, station, apply_settings=True)
                 if not tracks:
                     return "Не удалось загрузить треки (проверь токен)"
+                state["rotorStation"] = used_station
                 state["queue"] = tracks
                 state["index"] = 0
+                send_rotor_feedback(
+                    token,
+                    used_station,
+                    "radioStarted",
+                    batch_id=batch_id,
+                    from_=radio_started_from(state),
+                )
             return play_track_at(token, state, state.get("index", 0))
         mpv_ipc(["set_property", "pause", False])
         state["wantPlay"] = True
@@ -671,8 +873,19 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
 
     if action == "next":
         if not state.get("queue"):
-            state["queue"] = fetch_station_tracks(token, station)
+            tracks, batch_id, used_station = fetch_station_tracks(token, station, apply_settings=True)
+            if not tracks:
+                return "Не удалось загрузить треки (проверь токен)"
+            state["rotorStation"] = used_station
+            state["queue"] = tracks
             state["index"] = 0
+            send_rotor_feedback(
+                token,
+                used_station,
+                "radioStarted",
+                batch_id=batch_id,
+                from_=radio_started_from(state),
+            )
             return play_track_at(token, state, 0)
         return advance_track(token, state)
 
@@ -829,7 +1042,14 @@ def main() -> None:
         msg = ""
         extra_out: dict = {}
         if args.action:
-            msg = handle_standalone_action(args.action, args.value, token, args.download_dir, state, extra_out)
+            lock = acquire_state_lock(5.0)
+            try:
+                fresh = load_state()
+                state.clear()
+                state.update(fresh)
+                msg = handle_standalone_action(args.action, args.value, token, args.download_dir, state, extra_out)
+            finally:
+                release_state_lock(lock)
         print(json.dumps(build_standalone_status(token, state, msg, extra_out, allow_auto_advance=(args.action == "")), ensure_ascii=False))
         return
 
