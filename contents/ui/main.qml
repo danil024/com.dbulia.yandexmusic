@@ -26,6 +26,7 @@ PlasmoidItem {
     property real volume: 1.0
     property real prevVolume: 1.0
     property bool isLiked: false
+    property bool isDisliked: false
     property string playMode: "sequential"
     property string statusMsg: ""
     property var recentArtists: []
@@ -34,6 +35,7 @@ PlasmoidItem {
     property bool collectionDrawerOpen: false
     property int moodIndex: 0
     property int reloadSeq: 0
+    property var diagPending: ({})
 
     readonly property var moods: [
         { label: "Моя волна", station: "user:onyourwave", color: "#fa2d48" },
@@ -56,6 +58,9 @@ PlasmoidItem {
     }
 
     function runScript(args) {
+        var argText = args || "";
+        var actionMatch = argText.match(/--action\s+([^\s]+)/);
+        var source = actionMatch ? ("action:" + actionMatch[1]) : "refresh";
         var cmd = "python3 \"" + scriptPath + "\"";
         var tok = (Plasmoid.configuration.yandexToken || "").trim().replace(/"/g, "");
         var dlDir = (Plasmoid.configuration.downloadDir || "~/Music/YandexMusic").trim().replace(/"/g, "");
@@ -65,9 +70,15 @@ PlasmoidItem {
         if (dlDir.length > 0) {
             cmd += " --download-dir \"" + dlDir + "\"";
         }
-        if (args) {
-            cmd += " " + args;
+        if (argText) {
+            cmd += " " + argText;
         }
+        var pending = root.diagPending[cmd] || { source: source, ts: 0, attempts: 0, warned: false };
+        pending.source = source;
+        pending.ts = Date.now();
+        pending.attempts += 1;
+        root.diagPending[cmd] = pending;
+        console.log("ymusic diag requested source=" + source + " ts=" + pending.ts + " attempts=" + pending.attempts);
         executable.connectSource(cmd);
     }
 
@@ -102,11 +113,15 @@ PlasmoidItem {
 
         onNewData: (sourceName, data) => {
             var stdout = data["stdout"] || "";
+            var pending = root.diagPending[sourceName] || { source: "?", ts: 0, attempts: 0 };
+            delete root.diagPending[sourceName];
             executable.disconnectSource(sourceName);
+            var ok = false;
 
             if (stdout.trim().length > 0) {
                 try {
                     var parsed = JSON.parse(stdout);
+                    ok = true;
                     root.playerActive = !!parsed.active;
                     root.hasToken = !!parsed.hasToken;
                     root.playbackStatus = parsed.status || "Stopped";
@@ -121,6 +136,9 @@ PlasmoidItem {
                     }
                     if (parsed.liked !== undefined) {
                         root.isLiked = !!parsed.liked;
+                    }
+                    if (parsed.disliked !== undefined) {
+                        root.isDisliked = !!parsed.disliked;
                     }
                     if (parsed.playMode) {
                         root.playMode = parsed.playMode;
@@ -142,6 +160,7 @@ PlasmoidItem {
                 } catch (e) {
                 }
             }
+            console.log("ymusic diag response source=" + pending.source + " dt_ms=" + (pending.ts ? Date.now() - pending.ts : -1) + " attempts=" + pending.attempts + " stdout_len=" + stdout.trim().length + " json_ok=" + ok);
         }
     }
 
@@ -166,6 +185,23 @@ PlasmoidItem {
         repeat: true
         triggeredOnStart: true
         onTriggered: root.refresh()
+    }
+
+    Timer {
+        id: diagWatchdogTimer
+        interval: 2000
+        running: true
+        repeat: true
+        onTriggered: {
+            var now = Date.now();
+            for (var key in root.diagPending) {
+                var p = root.diagPending[key];
+                if (!p.warned && p.ts && now - p.ts > 10000) {
+                    p.warned = true;
+                    console.log("ymusic diag TIMEOUT source=" + p.source + " age_ms=" + (now - p.ts) + " attempts=" + p.attempts);
+                }
+            }
+        }
     }
 
     Timer {

@@ -506,6 +506,44 @@ Item {
                     }
                 }
 
+                // Dislike ("Не рекомендовать")
+                QQC2.ToolButton {
+                    implicitWidth: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
+                    implicitHeight: implicitWidth
+                    padding: 0
+                    onClicked: fullRep.rootItem.sendAction("dislike")
+                    QQC2.ToolTip.visible: hovered
+                    QQC2.ToolTip.text: "Не рекомендовать"
+                    background: Rectangle {
+                        radius: width / 2
+                        color: fullRep.rootItem.isDisliked ? "#2cff2d55" : (parent.hovered ? "#20ffffff" : "transparent")
+                    }
+                    contentItem: Canvas {
+                        property bool disliked: fullRep.rootItem.isDisliked
+                        onDislikedChanged: requestPaint()
+                        onWidthChanged: requestPaint()
+                        onPaint: {
+                            var ctx = getContext("2d");
+                            ctx.clearRect(0, 0, width, height);
+                            var s = Math.min(width, height) * 0.52;
+                            var ox = (width - s) / 2;
+                            var oy = (height - s) / 2;
+                            ctx.strokeStyle = disliked ? "#ff2d55" : "#d8d8de";
+                            ctx.lineWidth = Math.max(1.5, s * 0.11);
+                            ctx.lineCap = "round";
+                            ctx.beginPath();
+                            ctx.arc(ox + s * 0.5, oy + s * 0.5, s * 0.38, 0, Math.PI * 2);
+                            ctx.stroke();
+                            ctx.beginPath();
+                            ctx.moveTo(ox + s * 0.32, oy + s * 0.32);
+                            ctx.lineTo(ox + s * 0.68, oy + s * 0.68);
+                            ctx.moveTo(ox + s * 0.68, oy + s * 0.32);
+                            ctx.lineTo(ox + s * 0.32, oy + s * 0.68);
+                            ctx.stroke();
+                        }
+                    }
+                }
+
                 // Download
                 QQC2.ToolButton {
                     implicitWidth: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)

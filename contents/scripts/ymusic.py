@@ -17,6 +17,10 @@ import xml.etree.ElementTree as ET
 CACHE_DIR = os.path.expanduser("~/.cache/com.dbulia.yandexmusic")
 STATE_FILE = os.path.join(CACHE_DIR, "state.json")
 LOCK_FILE = os.path.join(CACHE_DIR, "state.lock")
+DIAG_FILE = os.path.join(CACHE_DIR, "diagnostics.log")
+DIAG_MAX_BYTES = 512 * 1024
+DIAG_MAX_LINES = 2000
+ADVANCE_RETRY_COOLDOWN = 20.0  # пауза после неудачного перехода, чтобы не крутить волну каждые 2 с
 MPV_SOCKS = [
     f"/tmp/ymusic_mpv_{os.getuid()}_0.sock",
     f"/tmp/ymusic_mpv_{os.getuid()}_1.sock",
@@ -34,6 +38,46 @@ MOOD_ENERGY_MAP = {
     "mood:calm": "calm",
     "mood:sad": "sad",
 }
+
+
+def diag(event: str, **fields) -> None:
+    """Append a bounded JSON diagnostics record. Never raises, never logs tokens."""
+    try:
+        rec = {"ts": round(time.time(), 3), "pid": os.getpid(), "event": event}
+        rec.update(fields)
+        line = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(DIAG_FILE, "a", encoding="utf-8") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                f.write(line)
+                f.flush()
+                if f.tell() > DIAG_MAX_BYTES:
+                    f.seek(0)
+                    kept = f.readlines()[-DIAG_MAX_LINES:]
+                    f.seek(0)
+                    f.truncate()
+                    f.writelines(kept)
+                    f.flush()
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+def _diag_argv(argv: list[str]) -> list[str]:
+    out = []
+    skip = False
+    for i, arg in enumerate(argv):
+        if skip:
+            skip = False
+            continue
+        if arg == "--token" and i + 1 < len(argv):
+            out.append("--token=<redacted>")
+            skip = True
+            continue
+        out.append(arg if len(arg) <= 80 else arg[:80] + "...")
+    return out
 
 
 def run_cmd(cmd: list[str], timeout: float = 2.0) -> tuple[int, str]:
@@ -62,18 +106,24 @@ def save_state(state: dict) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False)
         os.replace(tmp, STATE_FILE)
-    except Exception:
-        pass
+        diag("state_saved", keys=len(state), index=state.get("index"), station=state.get("station", "")[:60])
+    except Exception as exc:
+        diag("state_save_error", err=type(exc).__name__)
 
 
 def acquire_state_lock(wait: float = 0.0):
-    deadline = time.time() + max(0.0, wait)
+    started = time.time()
+    deadline = started + max(0.0, wait)
+    attempts = 0
     while True:
+        attempts += 1
         handle = None
         try:
             os.makedirs(CACHE_DIR, exist_ok=True)
             handle = open(LOCK_FILE, "w")
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if wait > 0:
+                diag("lock_acquired", wait=wait, waited_ms=int((time.time() - started) * 1000), attempts=attempts)
             return handle
         except Exception:
             if handle is not None:
@@ -82,6 +132,7 @@ def acquire_state_lock(wait: float = 0.0):
                 except Exception:
                     pass
             if time.time() >= deadline:
+                diag("lock_failed", wait=wait, waited_ms=int((time.time() - started) * 1000), attempts=attempts)
                 return None
             time.sleep(0.05)
 
@@ -101,8 +152,13 @@ def release_state_lock(handle) -> None:
 
 def mpv_ipc(command: list, sock: str | None = None) -> dict | None:
     target = sock or ACTIVE_SOCK
+    name = str(command[0]) if command else ""
+    if len(command) > 1 and name in ("get_property", "set_property"):
+        name += ":" + str(command[1])
     if not os.path.exists(target):
+        diag("mpv_ipc_missing", cmd=name, sock=os.path.basename(target))
         return None
+    started = time.time()
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(1.0)
@@ -116,8 +172,14 @@ def mpv_ipc(command: list, sock: str | None = None) -> dict | None:
                     break
                 buf += chunk
             line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace")
-            return json.loads(line) if line else None
-    except Exception:
+            result = json.loads(line) if line else None
+        dur = time.time() - started
+        if dur >= 0.3:
+            diag("mpv_ipc_slow", cmd=name, dur_ms=int(dur * 1000), sock=os.path.basename(target))
+        return result
+    except Exception as exc:
+        diag("mpv_ipc_error", cmd=name, err=type(exc).__name__,
+             dur_ms=int((time.time() - started) * 1000), sock=os.path.basename(target))
         return None
 
 
@@ -203,10 +265,17 @@ def ym_request(path: str, token: str, method: str = "GET", data: dict | None = N
         body = urllib.parse.urlencode(data).encode("utf-8")
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    started = time.time()
     try:
         with urllib.request.urlopen(req, timeout=8) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
+            result = json.loads(resp.read().decode("utf-8"))
+        dur = time.time() - started
+        if dur >= 0.5:
+            diag("ym_request_slow", path=path, method=method, dur_ms=int(dur * 1000), ok=True)
+        return result
+    except Exception as exc:
+        diag("ym_request_error", path=path, method=method, err=type(exc).__name__,
+             dur_ms=int((time.time() - started) * 1000))
         return None
 
 
@@ -294,6 +363,23 @@ def get_liked_ids(token: str, uid: str, state: dict, force: bool = False) -> set
         state["likesTs"] = now
         save_state(state)
     return set(liked)
+
+
+def get_disliked_ids(token: str, uid: str, state: dict, force: bool = False) -> set[str]:
+    now = time.time()
+    if not force and now - state.get("dislikesTs", 0) < 60 and isinstance(state.get("dislikedIds"), list):
+        return set(state["dislikedIds"])
+    res = ym_request(f"/users/{uid}/dislikes/tracks", token)
+    disliked = []
+    if res:
+        for item in res.get("result", {}).get("library", {}).get("tracks", []):
+            tid = str(item.get("id", ""))
+            if tid:
+                disliked.append(tid)
+        state["dislikedIds"] = disliked
+        state["dislikesTs"] = now
+        save_state(state)
+    return set(disliked)
 
 
 def get_track_mp3_url(token: str, track_id: str) -> str | None:
@@ -439,41 +525,44 @@ def fetch_station_tracks(
     return tracks, batch_id, target_station
 
 
+def _collect_fresh_tracks(tracks: list[dict], existing: set[str]) -> list[dict]:
+    fresh = []
+    for t in tracks or []:
+        tid = str(t.get("id", ""))
+        if tid and tid not in existing:
+            existing.add(tid)
+            fresh.append(t)
+    return fresh
+
+
 def play_track_at(token: str, state: dict, idx: int, record_history: bool = True) -> str:
     queue = state.get("queue", [])
     if not queue:
         return "Очередь пуста"
     prev_idx = state.get("index")
-    feedback_sent = False
     if idx < 0:
         idx = 0
     if idx >= len(queue):
         if str(state.get("station", "")).startswith("collection:"):
             idx = 0
         else:
-            send_transition_feedback(token, state, queue, prev_idx)
-            feedback_sent = True
             station = state.get("station", "user:onyourwave")
             last_id = queue[-1].get("id") if queue else None
             more, _batch_id, used_station = fetch_station_tracks(token, station, last_id)
             existing = {str(t.get("id")) for t in queue}
-            fresh = []
-            for t in more:
-                tid = str(t.get("id"))
-                if tid and tid not in existing:
-                    existing.add(tid)
-                    fresh.append(t)
-            if not fresh and more:
-                more, _batch_id, used_station = fetch_station_tracks(token, station, more[-1].get("id"))
-                existing = {str(t.get("id")) for t in queue}
-                fresh = []
-                for t in more:
-                    tid = str(t.get("id"))
-                    if tid and tid not in existing:
-                        existing.add(tid)
-                        fresh.append(t)
+            fresh = _collect_fresh_tracks(more, existing)
             if not fresh:
-                return "Не удалось продолжить волну"
+                # Повтор с id из уже имеющихся треков не может дать новых —
+                # запрашиваем свежую партию без привязки к очереди.
+                more, _batch_id, used_station = fetch_station_tracks(token, used_station or station)
+                fresh = _collect_fresh_tracks(more, existing)
+            disliked = {str(x) for x in state.get("dislikedIds", [])}
+            fresh = [t for t in fresh if str(t.get("id")) not in disliked]
+            if not fresh:
+                state["wantPlay"] = False
+                state["stopped"] = True
+                save_state(state)
+                return "Волна закончилась — выберите другую волну"
             if used_station:
                 state["rotorStation"] = used_station
             new_idx = len(queue)
@@ -495,7 +584,7 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
 
     is_collection = str(state.get("station", "")).startswith("collection:")
     rotor_station = str(state.get("rotorStation") or "")
-    if not feedback_sent and prev_idx is not None and prev_idx != idx:
+    if prev_idx is not None and prev_idx != idx:
         send_transition_feedback(token, state, state["queue"], prev_idx)
 
     if record_history and prev_idx is not None and prev_idx != idx and 0 <= prev_idx < len(state["queue"]):
@@ -604,12 +693,24 @@ def advance_track(token: str, state: dict) -> str:
     cur_idx = state.get("index", 0)
     station = str(state.get("station", "user:onyourwave"))
 
+    def play(idx: int) -> str:
+        state.pop("advanceFailTs", None)
+        err = play_track_at(token, state, idx)
+        if err:
+            state["advanceFailTs"] = time.time()
+            save_state(state)
+        return err
+
     if mode == "shuffle" and len(queue) > 1:
-        candidates = [i for i in range(len(queue)) if i != cur_idx]
-        return play_track_at(token, state, random.choice(candidates))
+        disliked = {str(x) for x in state.get("dislikedIds", [])}
+        candidates = [i for i in range(len(queue))
+                      if i != cur_idx and str(queue[i].get("id")) not in disliked]
+        if not candidates:
+            candidates = [i for i in range(len(queue)) if i != cur_idx]
+        return play(random.choice(candidates))
 
     if mode == "loop":
-        return play_track_at(token, state, (cur_idx + 1) % len(queue))
+        return play((cur_idx + 1) % len(queue))
 
     next_idx = cur_idx + 1
     if next_idx >= len(queue) and station.startswith("collection:"):
@@ -618,7 +719,7 @@ def advance_track(token: str, state: dict) -> str:
         state["stopped"] = True
         save_state(state)
         return ""
-    return play_track_at(token, state, next_idx)
+    return play(next_idx)
 
 
 def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_data: dict | None = None, allow_auto_advance: bool = True) -> dict:
@@ -632,6 +733,7 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
     now = time.time()
     in_seek_guard = (now - float(state.get("seekGuardTs", 0) or 0)) < 3.0
     in_fade_guard = (now - float(state.get("crossfadeGuardTs", 0) or 0)) < 5.0
+    in_advance_cooldown = (now - float(state.get("advanceFailTs", 0) or 0)) < ADVANCE_RETRY_COOLDOWN
     near_end = (dur_sec > 10.0) and (pos_sec > 0.0) and ((float(dur_sec) - float(pos_sec)) <= 3.2)
 
     if allow_auto_advance:
@@ -651,9 +753,13 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
                 now = time.time()
                 in_seek_guard = (now - float(state.get("seekGuardTs", 0) or 0)) < 3.0
                 in_fade_guard = (now - float(state.get("crossfadeGuardTs", 0) or 0)) < 5.0
+                in_advance_cooldown = (now - float(state.get("advanceFailTs", 0) or 0)) < ADVANCE_RETRY_COOLDOWN
                 near_end = (dur_sec > 10.0) and (pos_sec > 0.0) and ((float(dur_sec) - float(pos_sec)) <= 3.2)
-                if not seeking and not in_seek_guard and not in_fade_guard and state.get("wantPlay") and not state.get("stopped") and (idle is True or eof is True or near_end) and state.get("queue"):
+                if not seeking and not in_seek_guard and not in_fade_guard and not in_advance_cooldown and state.get("wantPlay") and not state.get("stopped") and (idle is True or eof is True or near_end) and state.get("queue"):
+                    old_idx = state.get("index")
                     err = advance_track(token, state)
+                    diag("auto_advance", old_index=old_idx, new_index=state.get("index"),
+                         idle=idle, eof=eof, near_end=near_end, err=(err or "")[:120])
                     if err and not extra_msg:
                         extra_msg = err
                     track = state.get("currentTrack") or track
@@ -680,10 +786,12 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
 
     uid = get_uid(token, state)
     liked = False
+    disliked = False
     collections = []
     if uid:
         if track.get("id"):
             liked = track["id"] in get_liked_ids(token, uid, state)
+            disliked = track["id"] in get_disliked_ids(token, uid, state)
         collections = fetch_user_collections(token, uid, state)
 
     recent = state.get("recentArtists", [])
@@ -709,6 +817,7 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
         "positionUs": int(float(pos_sec) * 1_000_000),
         "volume": max(0.0, min(1.0, vol)),
         "liked": liked,
+        "disliked": disliked,
         "playMode": state.get("playMode", "sequential"),
         "collections": collections,
         "recentArtists": recent,
@@ -720,6 +829,7 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
 
 
 def handle_standalone_action(action: str, value: str | None, token: str, download_dir: str, state: dict, extra_out: dict | None = None) -> str:
+    state.pop("advanceFailTs", None)
     station = state.get("station", "user:onyourwave")
 
     if action == "collection_list" and value:
@@ -953,17 +1063,55 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         if not tid or not uid:
             return "Нет активного трека"
         liked_ids = get_liked_ids(token, uid, state, force=True)
+        disliked_ids = get_disliked_ids(token, uid, state)
         if tid in liked_ids:
-            ym_request(f"/users/{uid}/likes/tracks/remove", token, method="POST", data={"track-ids": tid})
+            res = ym_request(f"/users/{uid}/likes/tracks/remove", token, method="POST", data={"track-ids": tid})
             liked_ids.discard(tid)
             msg = "Удалено из «Мне нравится»"
         else:
-            ym_request(f"/users/{uid}/likes/tracks/add-multiple", token, method="POST", data={"track-ids": tid})
+            res = ym_request(f"/users/{uid}/likes/tracks/add-multiple", token, method="POST", data={"track-ids": tid})
             liked_ids.add(tid)
             msg = "Добавлено в «Мне нравится»"
+            # Сервер при лайке сам снимает «Не рекомендовать».
+            disliked_ids.discard(tid)
         state["likedIds"] = list(liked_ids)
         state["likesTs"] = time.time()
+        state["dislikedIds"] = list(disliked_ids)
+        state["dislikesTs"] = time.time()
+        if res is None:
+            msg += " (ошибка API)"
         save_state(state)
+        return msg
+
+    if action == "dislike":
+        track = state.get("currentTrack") or {}
+        tid = track.get("id")
+        uid = get_uid(token, state)
+        if not tid or not uid:
+            return "Нет активного трека"
+        disliked_ids = get_disliked_ids(token, uid, state, force=True)
+        if tid in disliked_ids:
+            res = ym_request(f"/users/{uid}/dislikes/tracks/remove", token, method="POST", data={"track-ids": tid})
+            disliked_ids.discard(tid)
+            msg = "Отменено «Не рекомендовать»"
+        else:
+            res = ym_request(f"/users/{uid}/dislikes/tracks/add-multiple", token, method="POST", data={"track-ids": tid})
+            disliked_ids.add(tid)
+            msg = "Трек больше не будет рекомендоваться"
+            # Сервер при «Не рекомендовать» сам снимает лайк.
+            liked_ids = set(state.get("likedIds") or [])
+            liked_ids.discard(tid)
+            state["likedIds"] = list(liked_ids)
+            state["likesTs"] = time.time()
+        state["dislikedIds"] = list(disliked_ids)
+        state["dislikesTs"] = time.time()
+        if res is None:
+            msg += " (ошибка API)"
+        save_state(state)
+        # Сразу пропускаем текущий трек, чтобы он больше не звучал в этой волне.
+        adv_err = advance_track(token, state)
+        if adv_err:
+            msg += "; " + adv_err
         return msg
 
     if action == "download":
@@ -1043,6 +1191,8 @@ def main() -> None:
         extra_out: dict = {}
         if args.action:
             lock = acquire_state_lock(5.0)
+            if lock is None:
+                diag("action_without_lock", action=args.action)
             try:
                 fresh = load_state()
                 state.clear()
@@ -1088,6 +1238,7 @@ def main() -> None:
             "positionUs": 0,
             "volume": 0.7,
             "liked": False,
+            "disliked": False,
             "message": "Укажите OAuth-токен в настройках для автономной работы" if args.action else "",
         }, ensure_ascii=False))
         return
@@ -1108,10 +1259,19 @@ def main() -> None:
         "positionUs": int(pos_s or 0),
         "volume": float(vol_s or 1.0),
         "liked": False,
+        "disliked": False,
         "recentArtists": (state.get("recentArtists") or [])[:10],
         "message": mpris_msg,
     }, ensure_ascii=False))
 
 
 if __name__ == "__main__":
-    main()
+    _started = time.time()
+    diag("invoke_start", argv=_diag_argv(sys.argv[1:]))
+    try:
+        main()
+    except Exception as exc:
+        diag("invoke_crash", err=type(exc).__name__, msg=str(exc)[:200])
+        raise
+    finally:
+        diag("invoke_done", dur_ms=int((time.time() - _started) * 1000))
