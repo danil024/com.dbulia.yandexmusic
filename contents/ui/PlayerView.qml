@@ -218,12 +218,7 @@ Item {
         fullRep.rootItem.collectionTitle = item.title;
         fullRep.activeWaveTitle = item.title;
         fullRep.activeStationId = "collection:" + item.id;
-        if (!fullRep.rootItem.hasToken) {
-            fullRep.rootItem.collectionTracks = [];
-            fullRep.rootItem.collectionDrawerOpen = true;
-        } else {
-            fullRep.rootItem.sendAction("collection_list", item.id);
-        }
+        fullRep.rootItem.sendAction("collection", item.id);
         wavePopup.close();
         fullRep.wheelCollectionIndex = -1;
     }
@@ -959,20 +954,6 @@ Item {
                         onHoveredChanged: fullRep.updateVolumePopupState()
                     }
 
-                    WheelHandler {
-                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                        onWheel: (event) => {
-                            fullRep.noteInteraction();
-                            var dy = event.pixelDelta && event.pixelDelta.y !== 0 ? event.pixelDelta.y : event.angleDelta.y;
-                            if (dy === 0) return;
-                            var step = Math.max(-0.08, Math.min(0.08, dy / 1200));
-                            if (Math.abs(step) < 0.01) step = dy > 0 ? 0.01 : -0.01;
-                            var base = (volumeAnim.running ? fullRep.volumeUiTo : fullRep.rootItem.volume);
-                            fullRep.setVolumeSmooth(base + step);
-                            fullRep.showVolumePopupFromWheel();
-                        }
-                    }
-
                     contentItem: Canvas {
                         property real vol: fullRep.rootItem.volume
                         onVolChanged: requestPaint()
@@ -1138,10 +1119,6 @@ Item {
                     implicitHeight: implicitWidth
                     padding: 0
                     onClicked: fullRep.cyclePlayMode()
-                    WheelHandler {
-                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                        onWheel: (event) => fullRep.wheelSelectMode(event.angleDelta.y)
-                    }
                     QQC2.ToolTip.visible: hovered
                     QQC2.ToolTip.text: fullRep.rootItem.playMode === "loop"
                         ? "Режим: По кругу"
@@ -1369,14 +1346,6 @@ Item {
                                 }
                             }
                         }
-                        WheelHandler {
-                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                            onWheel: (event) => {
-                                if (navChip.modelData.tab === 0) fullRep.wheelSelectWave(event.angleDelta.y);
-                                else if (navChip.modelData.tab === 1) fullRep.wheelSelectMood(event.angleDelta.y);
-                                else fullRep.wheelSelectCollection(event.angleDelta.y);
-                            }
-                        }
                         background: Rectangle {
                             radius: height / 2
                             color: navChip.chipActive
@@ -1413,6 +1382,17 @@ Item {
         height: Math.min(Math.round(Kirigami.Units.gridUnit * 13 * fullRep.uiScale), Math.round(implicitContentHeight + topPadding + bottomPadding))
         padding: Math.round(10 * fullRep.uiScale)
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+        onClosed: {
+            // Если выбор сделан колёсиком — применяем при закрытии меню (не ждём таймер).
+            if (fullRep.wheelWaveIndex >= 0 && waveApplyTimer.running) { waveApplyTimer.stop(); fullRep.applyWheelWave(); }
+            else if (fullRep.wheelWaveIndex >= 0) { fullRep.wheelWaveIndex = -1; }
+
+            if (fullRep.wheelMoodIndex >= 0 && moodApplyTimer.running) { moodApplyTimer.stop(); fullRep.applyWheelMood(); }
+            else if (fullRep.wheelMoodIndex >= 0) { fullRep.wheelMoodIndex = -1; }
+
+            if (fullRep.wheelCollectionIndex >= 0 && collectionApplyTimer.running) { collectionApplyTimer.stop(); fullRep.applyWheelCollection(); }
+            else if (fullRep.wheelCollectionIndex >= 0) { fullRep.wheelCollectionIndex = -1; }
+        }
         enter: Transition {
             NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 120 }
             NumberAnimation { property: "scale"; from: 0.97; to: 1; duration: 130; easing.type: Easing.OutCubic }
