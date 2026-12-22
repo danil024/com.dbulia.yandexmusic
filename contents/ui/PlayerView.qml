@@ -128,8 +128,22 @@ Item {
         if (!wavePopup.opened) wavePopup.open();
     }
 
+    property real wheelSelectAccum: 0
+
     function wheelStep(deltaY) {
-        return deltaY > 0 ? -1 : (deltaY < 0 ? 1 : 0);
+        // Один щелчок колеса мыши (|angleDelta| >= 100) — ровно один пункт.
+        if (Math.abs(deltaY) >= 100) {
+            fullRep.wheelSelectAccum = 0;
+            return deltaY > 0 ? -1 : 1;
+        }
+        // Тачпад/плавная прокрутка: накапливаем до одного щелчка.
+        fullRep.wheelSelectAccum += deltaY;
+        if (Math.abs(fullRep.wheelSelectAccum) >= 90) {
+            var dir = fullRep.wheelSelectAccum > 0 ? -1 : 1;
+            fullRep.wheelSelectAccum = 0;
+            return dir;
+        }
+        return 0;
     }
 
     function wheelSelectWave(deltaY) {
@@ -441,7 +455,9 @@ Item {
         WheelHandler {
             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
             onWheel: (event) => {
-                if (wavePopup.opened || collectionPopup.opened || modePopup.opened || playlistDialog.opened) return;
+                // Меню выбора колёсиком должно оставаться открытым и переключаться дальше;
+                // блокируем только посторонние popup/диалоги.
+                if (collectionPopup.opened || playlistDialog.opened) return;
                 if (waveChipBtn.hovered) {
                     fullRep.wheelSelectWave(event.angleDelta.y);
                     return;
