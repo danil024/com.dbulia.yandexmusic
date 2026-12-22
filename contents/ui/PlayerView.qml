@@ -48,26 +48,31 @@ Item {
     function popupScreenGeometry(item, lx, ly) {
         var p = item.mapToGlobal(Qt.point(lx, ly));
         var screens = Qt.application.screens || [];
-        for (var i = 0; i < screens.length; ++i) {
-            var g = screens[i].geometry;
-            if (p.x >= g.x && p.y >= g.y && p.x <= g.x + g.width && p.y <= g.y + g.height)
-                return screens[i].desktopAvailableGeometry;
-        }
         var best = null;
         var bestDist = Infinity;
-        for (var j = 0; j < screens.length; ++j) {
-            var sg = screens[j].geometry;
-            var dx = p.x - (sg.x + sg.width / 2);
-            var dy = p.y - (sg.y + sg.height / 2);
+        for (var i = 0; i < screens.length; ++i) {
+            var s = screens[i];
+            // Qt 6: Screen objects expose virtualX/virtualY/width/height;
+            // Qt 5: geometry / desktopAvailableGeometry.
+            var g = s.virtualX !== undefined
+                ? Qt.rect(s.virtualX, s.virtualY, s.width, s.height)
+                : (s.geometry || s.desktopAvailableGeometry);
+            if (!g || g.width <= 0 || g.height <= 0) continue;
+            if (p.x >= g.x && p.y >= g.y && p.x <= g.x + g.width && p.y <= g.y + g.height)
+                return g;
+            var dx = p.x - (g.x + g.width / 2);
+            var dy = p.y - (g.y + g.height / 2);
             var dist = dx * dx + dy * dy;
             if (dist < bestDist) {
                 bestDist = dist;
-                best = screens[j];
+                best = g;
             }
         }
-        if (best) return best.desktopAvailableGeometry;
+        if (best) return best;
+        var att = Screen.geometry || Screen.desktopAvailableGeometry;
+        if (att && att.width > 0) return att;
         var win = fullRep.Window.window;
-        return win ? Qt.rect(0, 0, win.width, win.height) : Screen.desktopAvailableGeometry;
+        return win ? Qt.rect(0, 0, win.width, win.height) : Qt.rect(0, 0, 1920, 1080);
     }
 
     function popupFitWidth(item, desired) {
