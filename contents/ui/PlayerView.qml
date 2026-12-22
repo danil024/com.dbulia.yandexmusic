@@ -38,9 +38,12 @@ Item {
         sleepInactivityTimer.restart();
     }
 
-    // Меню должны оставаться на экране независимо от положения плазмоида
-    // (в том числе на правом/верхнем крае и на дополнительном мониторе).
-    readonly property real popupMargin: Math.round(8 * fullRep.uiScale)
+    // Меню позиционируются как нативные поповеры: открываются рядом с якорем,
+    // при нехватке места переворачиваются на другую сторону и всегда остаются
+    // целиком в доступной области экрана. Ширина зависит от содержимого,
+    // но никогда не падает ниже комфортной.
+    readonly property real popupMargin: Math.round(12 * fullRep.uiScale)
+    readonly property real popupComfortWidth: Math.round(Kirigami.Units.gridUnit * 16 * fullRep.uiScale)
 
     function popupScreenGeometry(item, lx, ly) {
         var p = item.mapToGlobal(Qt.point(lx, ly));
@@ -50,7 +53,6 @@ Item {
             if (p.x >= g.x && p.y >= g.y && p.x <= g.x + g.width && p.y <= g.y + g.height)
                 return screens[i].desktopAvailableGeometry;
         }
-        // Точка может быть под панелью — берём ближайший экран по центру.
         var best = null;
         var bestDist = Infinity;
         for (var j = 0; j < screens.length; ++j) {
@@ -63,29 +65,48 @@ Item {
                 best = screens[j];
             }
         }
-        return best ? best.desktopAvailableGeometry : Screen.desktopAvailableGeometry;
+        if (best) return best.desktopAvailableGeometry;
+        var win = fullRep.Window.window;
+        return win ? Qt.rect(0, 0, win.width, win.height) : Screen.desktopAvailableGeometry;
     }
 
-    function popupMaxWidth(item, desired) {
+    function popupFitWidth(item, desired) {
         var g = fullRep.popupScreenGeometry(item, 0, 0);
-        return Math.max(Math.round(Kirigami.Units.gridUnit * 8 * fullRep.uiScale),
-                        Math.min(desired, g.width - 2 * fullRep.popupMargin));
+        var limit = g.width - 2 * fullRep.popupMargin;
+        if (limit < fullRep.popupComfortWidth) limit = fullRep.popupComfortWidth;
+        return Math.max(fullRep.popupComfortWidth, Math.min(desired, limit));
     }
 
-    // Возвращает локальную для item позицию, при которой меню целиком
-    // помещается в доступную область экран(а/ов).
-    function popupClampedLocal(item, lx, ly, w, h) {
+    function popupClampLocal(item, lx, ly, w, h) {
         var g = fullRep.popupScreenGeometry(item, lx, ly);
         var p = item.mapToGlobal(Qt.point(lx, ly));
         var minX = g.x + fullRep.popupMargin;
         var minY = g.y + fullRep.popupMargin;
-        var maxX = g.x + g.width - w - fullRep.popupMargin;
-        var maxY = g.y + g.height - h - fullRep.popupMargin;
-        if (maxX < minX) maxX = minX;
-        if (maxY < minY) maxY = minY;
-        var cx = Math.max(minX, Math.min(p.x, maxX));
-        var cy = Math.max(minY, Math.min(p.y, maxY));
-        return item.mapFromGlobal(Qt.point(cx, cy));
+        var maxX = Math.max(minX, g.x + g.width - w - fullRep.popupMargin);
+        var maxY = Math.max(minY, g.y + g.height - h - fullRep.popupMargin);
+        return item.mapFromGlobal(Qt.point(
+            Math.max(minX, Math.min(p.x, maxX)),
+            Math.max(minY, Math.min(p.y, maxY))
+        ));
+    }
+
+    // lyPreferred / lyAlternate — локальные Y для двух вариантов открытия
+    // (над якорем и под ним). Выбирается тот, который требует меньше сдвига.
+    function popupFittedPos(item, lx, lyPreferred, lyAlternate, w, h) {
+        var g = fullRep.popupScreenGeometry(item, lx, lyPreferred);
+        var minX = g.x + fullRep.popupMargin;
+        var minY = g.y + fullRep.popupMargin;
+        var maxX = Math.max(minX, g.x + g.width - w - fullRep.popupMargin);
+        var maxY = Math.max(minY, g.y + g.height - h - fullRep.popupMargin);
+
+        var pp = item.mapToGlobal(Qt.point(lx, lyPreferred));
+        var pa = item.mapToGlobal(Qt.point(lx, lyAlternate));
+        var cp = Qt.point(Math.max(minX, Math.min(pp.x, maxX)), Math.max(minY, Math.min(pp.y, maxY)));
+        var ca = Qt.point(Math.max(minX, Math.min(pa.x, maxX)), Math.max(minY, Math.min(pa.y, maxY)));
+        var shiftP = Math.abs(cp.x - pp.x) + Math.abs(cp.y - pp.y);
+        var shiftA = Math.abs(ca.x - pa.x) + Math.abs(ca.y - pa.y);
+        var chosen = shiftP <= shiftA ? cp : ca;
+        return item.mapFromGlobal(chosen);
     }
 
     property real pendingVolume: -1
@@ -1070,12 +1091,14 @@ Item {
                         parent: volBtn
                         property real desiredX: Math.round((volBtn.width - width) / 2)
                         property real desiredY: -height - Math.round(10 * fullRep.uiScale)
-                        property point fittedPos: fullRep.popupClampedLocal(volBtn, desiredX, desiredY, width, height)
+                        property point fittedPos: fullRep.popupFittedPos(volBtn, desiredX, desiredY,
+                                                                          volBtn.height + Math.round(10 * fullRep.uiScale),
+                                                                          width, height)
                         x: fittedPos.x
                         y: fittedPos.y
-                        width: fullRep.popupMaxWidth(volBtn, Math.round(44 * fullRep.uiScale))
-                        height: Math.round(142 * fullRep.uiScale)
-                        padding: Math.round(8 * fullRep.uiScale)
+                        width: fullRep.popupFitWidth(volBtn, Math.round(52 * fullRep.uiScale))
+                        height: Math.round(150 * fullRep.uiScale)
+                        padding: Math.round(10 * fullRep.uiScale)
                         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutsideParent
                         enter: Transition {
                             NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 110 }
@@ -1273,12 +1296,14 @@ Item {
                     parent: modeBtn
                     property real desiredX: Math.round((modeBtn.width - width) / 2)
                     property real desiredY: modeBtn.height + Math.round(6 * fullRep.uiScale)
-                    property point fittedPos: fullRep.popupClampedLocal(modeBtn, desiredX, desiredY, width, height)
+                    property point fittedPos: fullRep.popupFittedPos(modeBtn, desiredX, desiredY,
+                                                                       -height - Math.round(8 * fullRep.uiScale),
+                                                                       width, height)
                     x: fittedPos.x
                     y: fittedPos.y
-                    width: fullRep.popupMaxWidth(modeBtn, Math.round(Kirigami.Units.gridUnit * 8.5 * fullRep.uiScale))
+                    width: fullRep.popupFitWidth(modeBtn, Math.round(Kirigami.Units.gridUnit * 10 * fullRep.uiScale))
                     height: implicitHeight
-                    padding: Math.round(8 * fullRep.uiScale)
+                    padding: Math.round(10 * fullRep.uiScale)
                     closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
                     onClosed: fullRep.modePopupFromWheel = false
                     background: Rectangle {
@@ -1288,7 +1313,7 @@ Item {
                         border.color: fullRep.menuBorder
                     }
                     contentItem: ColumnLayout {
-                        spacing: Math.round(2 * fullRep.uiScale)
+                        spacing: Math.round(4 * fullRep.uiScale)
                         Repeater {
                             model: [
                                 { id: "sequential", label: "Поочерёдно" },
@@ -1301,8 +1326,8 @@ Item {
                                 readonly property bool selected: fullRep.rootItem.playMode === modelData.id
                                 readonly property bool preview: fullRep.wheelModeIndex === index
                                 Layout.fillWidth: true
-                                implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.8 * fullRep.uiScale)
-                                padding: Math.round(6 * fullRep.uiScale)
+                                implicitHeight: Math.round(Kirigami.Units.gridUnit * 2.2 * fullRep.uiScale)
+                                padding: Math.round(10 * fullRep.uiScale)
                                 onClicked: {
                                     fullRep.wheelModeIndex = -1;
                                     fullRep.rootItem.playMode = modelData.id;
@@ -1320,7 +1345,7 @@ Item {
                                         text: modelData.label
                                         color: fullRep.menuText
                                         font.weight: selected || preview ? Font.Medium : Font.Normal
-                                        font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * fullRep.uiScale)
+                                        font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 1.05 * fullRep.uiScale)
                                     }
                                     Kirigami.Icon {
                                         Layout.preferredWidth: Math.round(Kirigami.Units.gridUnit * 0.8 * fullRep.uiScale)
@@ -1451,12 +1476,14 @@ Item {
         parent: chipRow
         property real desiredX: Math.round(fullRep.wavePopupAnchorX + (fullRep.wavePopupAnchorW - width) / 2)
         property real desiredY: -height - Math.round(10 * fullRep.uiScale)
-        property point fittedPos: fullRep.popupClampedLocal(chipRow, desiredX, desiredY, width, height)
+        property point fittedPos: fullRep.popupFittedPos(chipRow, desiredX, desiredY,
+                                                           chipRow.height + Math.round(10 * fullRep.uiScale),
+                                                           width, height)
         x: fittedPos.x
         y: fittedPos.y
-        width: fullRep.popupMaxWidth(chipRow, Math.round(Kirigami.Units.gridUnit * 15.5 * fullRep.uiScale))
-        height: Math.min(Math.round(Kirigami.Units.gridUnit * 13 * fullRep.uiScale), Math.round(implicitContentHeight + topPadding + bottomPadding))
-        padding: Math.round(10 * fullRep.uiScale)
+        width: fullRep.popupFitWidth(chipRow, Math.round(Kirigami.Units.gridUnit * 20 * fullRep.uiScale))
+        height: Math.min(Math.round(Kirigami.Units.gridUnit * 18 * fullRep.uiScale), Math.round(implicitContentHeight + topPadding + bottomPadding))
+        padding: Math.round(12 * fullRep.uiScale)
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
         onClosed: {
             // Если выбор сделан колёсиком — применяем при закрытии меню (не ждём таймер).
@@ -1505,7 +1532,7 @@ Item {
                     text: fullRep.waveMenuTab === 0 ? "Волны" : (fullRep.waveMenuTab === 1 ? "Настроение" : "Коллекция")
                     color: fullRep.menuSubText
                     font.weight: Font.DemiBold
-                    font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9 * fullRep.uiScale))
+                    font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 1.05 * fullRep.uiScale))
                 }
 
                 QQC2.ToolButton {
@@ -1533,7 +1560,7 @@ Item {
                 ListView {
                     id: waveListView
                     width: parent.width
-                    spacing: Math.round(2 * fullRep.uiScale)
+                    spacing: Math.round(4 * fullRep.uiScale)
                     model: {
                         var arr = [];
                         for (var i = 0; i < fullRep.baseWaves.length; i++) {
@@ -1565,7 +1592,7 @@ Item {
                         readonly property bool selected: fullRep.activeStationId === modelData.station
                         readonly property bool wheelPreview: fullRep.waveMenuTab === 0 && fullRep.wheelWaveIndex === index
                         width: ListView.view.width
-                        implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
+                        implicitHeight: Math.round(Kirigami.Units.gridUnit * 2.2 * fullRep.uiScale)
                         onClicked: {
                             wavePopup.close();
                             fullRep.activeStationId = modelData.station;
@@ -1577,7 +1604,7 @@ Item {
                                 fullRep.rootItem.sendAction("station", modelData.station);
                             }
                         }
-                        padding: Math.round(6 * fullRep.uiScale)
+                        padding: Math.round(10 * fullRep.uiScale)
                         background: Rectangle {
                             radius: Math.round(8 * fullRep.uiScale)
                             color: parent.down || wheelPreview ? fullRep.menuActive : (parent.hovered || parent.highlighted ? fullRep.menuHover : "transparent")
@@ -1595,7 +1622,7 @@ Item {
                                 text: modelData.sub.length > 0 ? (modelData.title + " · " + modelData.sub) : modelData.title
                                 color: fullRep.menuText
                                 font.weight: selected ? Font.Medium : Font.Normal
-                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9 * fullRep.uiScale))
+                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 1.05 * fullRep.uiScale))
                                 elide: Text.ElideRight
                             }
                             Kirigami.Icon {
@@ -1622,7 +1649,7 @@ Item {
                 ListView {
                     id: moodListView
                     width: parent.width
-                    spacing: Math.round(2 * fullRep.uiScale)
+                    spacing: Math.round(4 * fullRep.uiScale)
                     model: fullRep.rootItem.moods
                     delegate: QQC2.ItemDelegate {
                         required property var modelData
@@ -1630,7 +1657,7 @@ Item {
                         readonly property bool selected: fullRep.rootItem.moodIndex === index
                         readonly property bool wheelPreview: fullRep.waveMenuTab === 1 && fullRep.wheelMoodIndex === index
                         width: ListView.view.width
-                        implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
+                        implicitHeight: Math.round(Kirigami.Units.gridUnit * 2.2 * fullRep.uiScale)
                         onClicked: {
                             wavePopup.close();
                             fullRep.activeWaveTitle = modelData.label;
@@ -1638,7 +1665,7 @@ Item {
                             fullRep.rootItem.moodIndex = index;
                             fullRep.rootItem.triggerStationSwitch();
                         }
-                        padding: Math.round(6 * fullRep.uiScale)
+                        padding: Math.round(10 * fullRep.uiScale)
                         background: Rectangle {
                             radius: Math.round(8 * fullRep.uiScale)
                             color: parent.down || wheelPreview ? fullRep.menuActive : (parent.hovered || parent.highlighted ? fullRep.menuHover : "transparent")
@@ -1656,7 +1683,7 @@ Item {
                                 text: modelData.label
                                 color: fullRep.menuText
                                 font.weight: selected ? Font.Medium : Font.Normal
-                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9 * fullRep.uiScale))
+                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 1.05 * fullRep.uiScale))
                                 elide: Text.ElideRight
                             }
                             Kirigami.Icon {
@@ -1683,7 +1710,7 @@ Item {
                 ListView {
                     id: collectionListView
                     width: parent.width
-                    spacing: Math.round(3 * fullRep.uiScale)
+                    spacing: Math.round(4 * fullRep.uiScale)
                     model: fullRep.rootItem.collections || [{ id: "likes", title: "Мне нравится", count: 0 }]
                     delegate: QQC2.ItemDelegate {
                         id: collectionItem
@@ -1692,7 +1719,7 @@ Item {
                         readonly property bool selected: fullRep.activeStationId === "collection:" + modelData.id
                         readonly property bool wheelPreview: fullRep.waveMenuTab === 2 && fullRep.wheelCollectionIndex === index
                         width: ListView.view.width
-                        implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
+                        implicitHeight: Math.round(Kirigami.Units.gridUnit * 2.2 * fullRep.uiScale)
                         onClicked: {
                             wavePopup.close();
                             fullRep.rootItem.collectionTitle = modelData.title;
@@ -1705,7 +1732,7 @@ Item {
                                 fullRep.rootItem.sendAction("collection_list", modelData.id);
                             }
                         }
-                        padding: Math.round(6 * fullRep.uiScale)
+                        padding: Math.round(10 * fullRep.uiScale)
                         background: Rectangle {
                             radius: Math.round(8 * fullRep.uiScale)
                             color: parent.down || wheelPreview ? fullRep.menuActive : (parent.hovered || parent.highlighted ? fullRep.menuHover : "transparent")
@@ -1723,7 +1750,7 @@ Item {
                                 text: modelData.count > 0 ? (modelData.title + " (" + modelData.count + ")") : modelData.title
                                 color: fullRep.menuText
                                 font.weight: selected ? Font.Medium : Font.Normal
-                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9 * fullRep.uiScale))
+                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 1.05 * fullRep.uiScale))
                                 elide: Text.ElideRight
                             }
                             Kirigami.Icon {
@@ -1775,14 +1802,12 @@ Item {
         property string editTitle: ""
         property real desiredX: Math.round((fullRep.width - width) / 2)
         property real desiredY: Math.round((fullRep.height - height) / 2)
-        property point fittedPos: fullRep.popupClampedLocal(fullRep, desiredX, desiredY, width, height)
+        property point fittedPos: fullRep.popupClampLocal(fullRep, desiredX, desiredY, width, height)
         x: fittedPos.x
         y: fittedPos.y
-        width: fullRep.popupMaxWidth(fullRep, Math.min(Math.round(Kirigami.Units.gridUnit * 22 * fullRep.uiScale),
-                                                       Math.max(Math.round(fullRep.width - Math.round(16 * fullRep.uiScale)),
-                                                                Math.round(Kirigami.Units.gridUnit * 18 * fullRep.uiScale))))
+        width: fullRep.popupFitWidth(fullRep, Math.round(Kirigami.Units.gridUnit * 24 * fullRep.uiScale))
         height: implicitHeight
-        padding: Math.round(14 * fullRep.uiScale)
+        padding: Math.round(16 * fullRep.uiScale)
         modal: true
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
         onOpened: {
@@ -1818,7 +1843,7 @@ Item {
                 wrapMode: Text.WordWrap
                 text: "«" + playlistDialog.editTitle + "» — это действие нельзя отменить."
                 color: fullRep.menuSubText
-                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * fullRep.uiScale)
+                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 1.05 * fullRep.uiScale)
             }
 
             QQC2.TextField {
@@ -1845,7 +1870,7 @@ Item {
                 QQC2.Button {
                     flat: true
                     text: "Отмена"
-                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * fullRep.uiScale)
+                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 1.05 * fullRep.uiScale)
                     onClicked: playlistDialog.close()
                 }
                 QQC2.Button {
@@ -1853,7 +1878,7 @@ Item {
                     text: playlistDialog.editMode === "create" ? "Создать"
                         : (playlistDialog.editMode === "rename" ? "Сохранить" : "Удалить")
                     enabled: playlistDialog.editMode === "delete" || nameField.text.trim().length > 0
-                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * fullRep.uiScale)
+                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 1.05 * fullRep.uiScale)
                     onClicked: {
                         if (playlistDialog.editMode === "create") {
                             fullRep.rootItem.sendAction("playlist_create", fullRep.playlistArg(nameField.text));
@@ -1881,14 +1906,14 @@ Item {
         parent: fullRep
         property real desiredX: Math.round((fullRep.width - width) / 2)
         property real desiredY: -height - Math.round(10 * fullRep.uiScale)
-        property point fittedPos: fullRep.popupClampedLocal(fullRep, desiredX, desiredY, width, height)
+        property point fittedPos: fullRep.popupFittedPos(fullRep, desiredX, desiredY,
+                                                           fullRep.height + Math.round(10 * fullRep.uiScale),
+                                                           width, height)
         x: fittedPos.x
         y: fittedPos.y
-        width: fullRep.popupMaxWidth(fullRep, Math.min(Math.round(Kirigami.Units.gridUnit * 24 * fullRep.uiScale),
-                                                       Math.max(Math.round(fullRep.width),
-                                                                Math.round(Kirigami.Units.gridUnit * 20 * fullRep.uiScale))))
-        height: Math.round(Kirigami.Units.gridUnit * 16.5 * fullRep.uiScale)
-        padding: Math.round(14 * fullRep.uiScale)
+        width: fullRep.popupFitWidth(fullRep, Math.round(Kirigami.Units.gridUnit * 28 * fullRep.uiScale))
+        height: Math.round(Kirigami.Units.gridUnit * 18 * fullRep.uiScale)
+        padding: Math.round(16 * fullRep.uiScale)
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
         onClosed: fullRep.rootItem.collectionDrawerOpen = false
         enter: Transition {
@@ -1946,7 +1971,7 @@ Item {
                     text: "Слушать"
                     icon.name: "media-playback-start"
                     visible: fullRep.rootItem.collectionTracks.length > 0
-                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * fullRep.uiScale)
+                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 1.05 * fullRep.uiScale)
                     onClicked: {
                         fullRep.rootItem.collectionDrawerOpen = false;
                         fullRep.rootItem.sendAction("collection_play_at", 0);
@@ -2007,7 +2032,7 @@ Item {
                         required property int index
 
                         width: ListView.view.width
-                        height: Math.round(Kirigami.Units.gridUnit * 2.5 * fullRep.uiScale)
+                        height: Math.round(Kirigami.Units.gridUnit * 2.8 * fullRep.uiScale)
                         onClicked: {
                             fullRep.rootItem.collectionDrawerOpen = false;
                             fullRep.rootItem.sendAction("collection_play_at", index);
@@ -2020,7 +2045,7 @@ Item {
                             spacing: Math.round(10 * fullRep.uiScale)
 
                             Rectangle {
-                                readonly property real sz: Math.round(Kirigami.Units.gridUnit * 1.8 * fullRep.uiScale)
+                                readonly property real sz: Math.round(Kirigami.Units.gridUnit * 2 * fullRep.uiScale)
                                 Layout.preferredWidth: sz
                                 Layout.preferredHeight: sz
                                 radius: Math.round(8 * fullRep.uiScale)
@@ -2044,7 +2069,7 @@ Item {
                                     text: modelData.title || "Без названия"
                                     color: fullRep.menuText
                                     font.weight: Font.Medium
-                                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.96 * fullRep.uiScale)
+                                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 1.05 * fullRep.uiScale)
                                     elide: Text.ElideRight
                                 }
 
@@ -2052,7 +2077,7 @@ Item {
                                     Layout.fillWidth: true
                                     text: modelData.artist || ""
                                     color: fullRep.menuSubText
-                                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.84 * fullRep.uiScale)
+                                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.92 * fullRep.uiScale)
                                     elide: Text.ElideRight
                                 }
                             }
