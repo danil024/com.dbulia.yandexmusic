@@ -251,7 +251,7 @@ def run_crossfade_worker(old_sock: str, new_sock: str, target_vol: int) -> None:
     mpv_ipc(["stop"], sock=old_sock)
 
 
-def ym_request(path: str, token: str, method: str = "GET", data: dict | None = None, json_body: dict | None = None) -> dict | None:
+def ym_request_raw(path: str, token: str, method: str = "GET", data: dict | None = None, json_body: dict | None = None) -> dict | str | None:
     url = f"{YM_API}{path}"
     headers = {
         "Authorization": f"OAuth {token}",
@@ -268,7 +268,11 @@ def ym_request(path: str, token: str, method: str = "GET", data: dict | None = N
     started = time.time()
     try:
         with urllib.request.urlopen(req, timeout=8) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8")
+        try:
+            result = json.loads(raw)
+        except Exception:
+            result = raw
         dur = time.time() - started
         if dur >= 0.5:
             diag("ym_request_slow", path=path, method=method, dur_ms=int(dur * 1000), ok=True)
@@ -277,6 +281,12 @@ def ym_request(path: str, token: str, method: str = "GET", data: dict | None = N
         diag("ym_request_error", path=path, method=method, err=type(exc).__name__,
              dur_ms=int((time.time() - started) * 1000))
         return None
+
+
+def ym_request(path: str, token: str, method: str = "GET", data: dict | None = None, json_body: dict | None = None) -> dict | None:
+    """Обычный запрос: возвращает только JSON-объект (или None)."""
+    result = ym_request_raw(path, token, method=method, data=data, json_body=json_body)
+    return result if isinstance(result, dict) else None
 
 
 def send_rotor_feedback(
@@ -340,12 +350,37 @@ def get_uid(token: str, state: dict) -> str | None:
     if state.get("uid") and state.get("uidToken") == hashlib.sha1(token.encode()).hexdigest()[:12]:
         return str(state["uid"])
     acc = ym_request("/account/status", token)
-    uid = str(acc.get("result", {}).get("account", {}).get("uid", "")) if acc else ""
+    uid = str(acc.get("result", {}).get("account", {}).get("uid", "")) if isinstance(acc, dict) else ""
     if uid:
         state["uid"] = uid
         state["uidToken"] = hashlib.sha1(token.encode()).hexdigest()[:12]
         save_state(state)
     return uid or None
+
+
+def _normalize_playlist_item(pl: dict) -> dict | None:
+    kind = pl.get("kind")
+    title = pl.get("title")
+    if kind is None or not title:
+        return None
+    owner = pl.get("owner") or {}
+    uid = owner.get("uid")
+    return {
+        "id": str(kind),
+        "title": str(title),
+        "count": int(pl.get("trackCount", 0) or 0),
+        "ownerUid": str(uid) if uid is not None else "",
+        "revision": int(pl.get("revision", 0) or 0),
+    }
+
+
+def _playlist_revision(token: str, uid: str, kind: str) -> int:
+    res = ym_request(f"/users/{uid}/playlists/{urllib.parse.quote(str(kind))}", token)
+    if isinstance(res, dict):
+        result = res.get("result") or {}
+        if isinstance(result, dict):
+            return int(result.get("revision", 0) or 0)
+    return 0
 
 
 def get_liked_ids(token: str, uid: str, state: dict, force: bool = False) -> set[str]:
@@ -410,61 +445,91 @@ def get_track_mp3_url(token: str, track_id: str) -> str | None:
         return None
 
 
-def fetch_user_collections(token: str, uid: str, state: dict) -> list[dict]:
+def fetch_user_collections(token: str, uid: str, state: dict, force: bool = False) -> list[dict]:
     now = time.time()
-    if now - state.get("collectionsTs", 0) < 120 and isinstance(state.get("collections"), list):
+    if not force and now - state.get("collectionsTs", 0) < 120 and isinstance(state.get("collections"), list):
         return state["collections"]
-    cols = [{"id": "likes", "title": "Мне нравится", "count": len(state.get("likedIds", []))}]
+    cols = [{"id": "likes", "title": "Мне нравится", "count": len(state.get("likedIds", [])), "ownerUid": uid, "revision": 0}]
     res = ym_request(f"/users/{uid}/playlists/list", token)
-    if res:
-        for pl in res.get("result", []):
-            kind = pl.get("kind")
-            title = pl.get("title")
-            if kind is not None and title:
-                cols.append({
-                    "id": str(kind),
-                    "title": title,
-                    "count": int(pl.get("trackCount", 0) or 0),
-                })
-    state["collections"] = cols[:20]
+    if isinstance(res, dict):
+        for pl in res.get("result", []) or []:
+            item = _normalize_playlist_item(pl if isinstance(pl, dict) else {})
+            if item:
+                cols.append(item)
+    state["collections"] = cols[:50]
     state["collectionsTs"] = now
     save_state(state)
     return state["collections"]
+
+
+def _track_from_api(t: dict) -> dict | None:
+    tid = str(t.get("id", ""))
+    if not tid:
+        return None
+    artists = ", ".join(a.get("name", "") for a in t.get("artists", []) if a.get("name"))
+    albums = t.get("albums") or []
+    album = albums[0].get("title", "") if albums else ""
+    album_id = str(albums[0].get("id", "")) if albums and albums[0].get("id") is not None else ""
+    cover = t.get("coverUri", "")
+    art_url = f"https://{cover.replace('%%', '400x400')}" if cover else ""
+    return {
+        "id": tid,
+        "title": t.get("title", "Без названия"),
+        "artist": artists or "Яндекс Музыка",
+        "album": album,
+        "albumId": album_id,
+        "artUrl": art_url,
+        "durationMs": int(t.get("durationMs", 0) or 0),
+    }
 
 
 def fetch_collection_tracks(token: str, uid: str, col_id: str) -> list[dict]:
     raw_tracks = []
     if col_id == "likes":
         res = ym_request(f"/users/{uid}/likes/tracks", token)
-        tids = [str(item.get("id", "")) for item in (res or {}).get("result", {}).get("library", {}).get("tracks", []) if item.get("id")][:50]
+        tids = [str(item.get("id", "")) for item in (res or {}).get("result", {}).get("library", {}).get("tracks", []) if item.get("id")][:100]
         if tids:
             tr_res = ym_request("/tracks", token, method="POST", data={"track-ids": ",".join(tids)})
             raw_tracks = (tr_res or {}).get("result", [])
     else:
-        res = ym_request(f"/users/{uid}/playlists/{urllib.parse.quote(col_id)}", token)
-        for item in (res or {}).get("result", {}).get("tracks", [])[:50]:
-            if item.get("track"):
+        res = ym_request(f"/users/{uid}/playlists/{urllib.parse.quote(str(col_id))}", token)
+        for item in (res or {}).get("result", {}).get("tracks", [])[:100]:
+            if isinstance(item, dict) and item.get("track"):
                 raw_tracks.append(item["track"])
 
     tracks = []
     for t in raw_tracks:
-        tid = str(t.get("id", ""))
-        if not tid:
-            continue
-        artists = ", ".join(a.get("name", "") for a in t.get("artists", []) if a.get("name"))
-        albums = t.get("albums") or []
-        album = albums[0].get("title", "") if albums else ""
-        cover = t.get("coverUri", "")
-        art_url = f"https://{cover.replace('%%', '400x400')}" if cover else ""
-        tracks.append({
-            "id": tid,
-            "title": t.get("title", "Без названия"),
-            "artist": artists or "Яндекс Музыка",
-            "album": album,
-            "artUrl": art_url,
-            "durationMs": int(t.get("durationMs", 0) or 0),
-        })
+        track = _track_from_api(t if isinstance(t, dict) else {})
+        if track:
+            tracks.append(track)
     return tracks
+
+
+def _ensure_track_album_id(token: str, track: dict) -> dict:
+    if track.get("albumId"):
+        return track
+    tid = str(track.get("id") or "")
+    if not tid:
+        return track
+    res = ym_request("/tracks", token, method="POST", data={"track-ids": tid})
+    items = (res or {}).get("result") if isinstance(res, dict) else None
+    if isinstance(items, list):
+        for t in items:
+            full = _track_from_api(t if isinstance(t, dict) else {})
+            if full and str(full.get("id")) == tid and full.get("albumId"):
+                track = {**track, **full}
+                return track
+    return track
+
+
+def _playlist_change_diff_insert(track_id: str, album_id: str, at: int = 0) -> str:
+    op = {"op": "insert", "at": int(at), "tracks": [{"id": str(track_id), "albumId": int(album_id) if str(album_id).isdigit() else str(album_id)}]}
+    return json.dumps([op], ensure_ascii=False)
+
+
+def _playlist_change_diff_delete(from_idx: int, to_idx: int) -> str:
+    op = {"op": "delete", "from": int(from_idx), "to": int(to_idx)}
+    return json.dumps([op], ensure_ascii=False)
 
 
 def fetch_station_tracks(
@@ -692,14 +757,46 @@ def advance_track(token: str, state: dict) -> str:
     mode = state.get("playMode", "sequential")
     cur_idx = state.get("index", 0)
     station = str(state.get("station", "user:onyourwave"))
+    is_collection = station.startswith("collection:")
 
-    def play(idx: int) -> str:
+    def stop_collection_end(msg: str = "") -> str:
+        mpv_ipc(["stop"])
+        state["wantPlay"] = False
+        state["stopped"] = True
+        state.pop("advanceFailTs", None)
+        save_state(state)
+        return msg
+
+    def fail(msg: str) -> str:
+        state["advanceFailTs"] = time.time()
+        save_state(state)
+        return msg
+
+    def try_play(idx: int) -> str:
         state.pop("advanceFailTs", None)
         err = play_track_at(token, state, idx)
-        if err:
-            state["advanceFailTs"] = time.time()
-            save_state(state)
-        return err
+        if not err:
+            state.pop("advanceFailTs", None)
+            return ""
+        track = (state.get("queue") or [{}])[idx] if 0 <= idx < len(state.get("queue") or []) else {}
+        diag("advance_play_failed", index=idx, track_id=str(track.get("id", "")), err=(err or "")[:160])
+        if err == "Не удалось получить поток трека":
+            return err
+        return fail(err)
+
+    def try_candidates(indices: list[int]) -> str:
+        last_err = ""
+        for idx in indices:
+            err = try_play(idx)
+            if not err:
+                return ""
+            last_err = err
+            if err != "Не удалось получить поток трека":
+                return err
+            # skip unplayable track and continue
+        if last_err == "Не удалось получить поток трека":
+            return fail("Не удалось получить поток ни одного из следующих треков")
+        return fail(last_err or "Не удалось продолжить воспроизведение")
 
     if mode == "shuffle" and len(queue) > 1:
         disliked = {str(x) for x in state.get("dislikedIds", [])}
@@ -707,19 +804,42 @@ def advance_track(token: str, state: dict) -> str:
                       if i != cur_idx and str(queue[i].get("id")) not in disliked]
         if not candidates:
             candidates = [i for i in range(len(queue)) if i != cur_idx]
-        return play(random.choice(candidates))
+        random.shuffle(candidates)
+        return try_candidates(candidates[: min(10, len(candidates))])
 
     if mode == "loop":
-        return play((cur_idx + 1) % len(queue))
+        n = len(queue)
+        candidates = [((cur_idx + 1 + offset) % n) for offset in range(n)]
+        return try_candidates(candidates[: min(10, len(candidates))])
 
-    next_idx = cur_idx + 1
-    if next_idx >= len(queue) and station.startswith("collection:"):
-        mpv_ipc(["stop"])
-        state["wantPlay"] = False
-        state["stopped"] = True
-        save_state(state)
-        return ""
-    return play(next_idx)
+    # sequential
+    attempts = 0
+    idx = cur_idx + 1
+    last_err = ""
+    max_attempts = 10
+    while attempts < max_attempts:
+        if idx >= len(state.get("queue") or []):
+            if is_collection:
+                return stop_collection_end("")
+            # play_track_at() can extend queue for non-collection stations
+        err = try_play(idx)
+        if not err:
+            return ""
+        last_err = err
+        if err != "Не удалось получить поток трека":
+            return err
+        attempts += 1
+        idx += 1
+        if is_collection and idx >= len(state.get("queue") or []):
+            return stop_collection_end("Не удалось воспроизвести оставшиеся треки коллекции")
+        if not is_collection and idx >= len(state.get("queue") or []) + 5:
+            break
+
+    if last_err == "Не удалось получить поток трека":
+        if is_collection:
+            return stop_collection_end("Не удалось воспроизвести оставшиеся треки коллекции")
+        return fail("Не удалось получить поток ни одного из следующих треков")
+    return fail(last_err or "Не удалось продолжить воспроизведение")
 
 
 def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_data: dict | None = None, allow_auto_advance: bool = True) -> dict:
@@ -832,20 +952,31 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
     state.pop("advanceFailTs", None)
     station = state.get("station", "user:onyourwave")
 
-    if action == "collection_list" and value:
+    def refresh_collections(force: bool = True):
+        uid = get_uid(token, state)
+        if not uid:
+            return []
+        cols = fetch_user_collections(token, uid, state, force=force)
+        if extra_out is not None:
+            extra_out["collections"] = cols
+        return cols
+
+    def open_collection(col_id: str, msg: str = ""):
         uid = get_uid(token, state)
         if not uid:
             return "Ошибка аккаунта (проверь токен)"
-        tracks = fetch_collection_tracks(token, uid, value)
-        if not tracks:
-            return "Список пуст или недоступен"
-        state["previewColId"] = value
+        tracks = fetch_collection_tracks(token, uid, col_id)
+        state["previewColId"] = str(col_id)
         state["previewTracks"] = tracks
         save_state(state)
         if extra_out is not None:
             extra_out["collectionTracks"] = tracks
-            extra_out["collectionId"] = value
-        return ""
+            extra_out["collectionId"] = str(col_id)
+            extra_out["collectionTitle"] = next((c.get("title", "") for c in (state.get("collections") or []) if str(c.get("id")) == str(col_id)), "")
+        return msg
+
+    if action == "collection_list" and value:
+        return open_collection(str(value))
 
     if action == "collection_play_at" and value is not None:
         try:
@@ -863,6 +994,118 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         state["history"] = []
         save_state(state)
         return play_track_at(token, state, state["index"])
+
+    if action == "playlist_create":
+        uid = get_uid(token, state)
+        if not uid:
+            return "Ошибка аккаунта (проверь токен)"
+        title = (value or "").strip()
+        if not title:
+            return "Введите название плейлиста"
+        res = ym_request(f"/users/{uid}/playlists/create", token, method="POST", data={"title": title, "visibility": "private"})
+        if not isinstance(res, dict):
+            return "Не удалось создать плейлист"
+        refresh_collections(force=True)
+        return f"Плейлист создан: {title}"
+
+    if action == "playlist_rename" and value:
+        uid = get_uid(token, state)
+        if not uid:
+            return "Ошибка аккаунта (проверь токен)"
+        raw = str(value)
+        kind, _, new_title = raw.partition("::")
+        kind = kind.strip()
+        new_title = new_title.strip()
+        if not kind or kind == "likes":
+            return "Этот плейлист нельзя переименовать"
+        if not new_title:
+            return "Введите новое название"
+        res = ym_request(f"/users/{uid}/playlists/{urllib.parse.quote(kind)}/name", token, method="POST", data={"value": new_title})
+        if not isinstance(res, dict):
+            return "Не удалось переименовать плейлист"
+        refresh_collections(force=True)
+        if str(state.get("previewColId")) == kind:
+            open_collection(kind)
+        return f"Плейлист переименован: {new_title}"
+
+    if action == "playlist_delete" and value:
+        uid = get_uid(token, state)
+        if not uid:
+            return "Ошибка аккаунта (проверь токен)"
+        kind = str(value).strip()
+        if not kind or kind == "likes":
+            return "Этот плейлист нельзя удалить"
+        res = ym_request_raw(f"/users/{uid}/playlists/{urllib.parse.quote(kind)}/delete", token, method="POST")
+        ok = isinstance(res, str) and res.strip().lower() == "ok"
+        ok = ok or (isinstance(res, dict) and str(res.get("result", "")).lower() == "ok")
+        if not ok:
+            return "Не удалось удалить плейлист"
+        refresh_collections(force=True)
+        if str(state.get("previewColId")) == kind:
+            state["previewTracks"] = []
+            state["previewColId"] = "likes"
+            save_state(state)
+            if extra_out is not None:
+                extra_out["collectionTracks"] = []
+                extra_out["collectionId"] = "likes"
+                extra_out["closeCollection"] = True
+        return "Плейлист удалён"
+
+    if action == "playlist_add_track" and value:
+        uid = get_uid(token, state)
+        if not uid:
+            return "Ошибка аккаунта (проверь токен)"
+        kind = str(value).strip()
+        if not kind or kind == "likes":
+            return "Добавлять можно только в пользовательский плейлист"
+        track = state.get("currentTrack") or {}
+        track = _ensure_track_album_id(token, dict(track))
+        track_id = str(track.get("id") or "")
+        album_id = str(track.get("albumId") or "")
+        if not track_id or not album_id:
+            return "У текущего трека нет данных для добавления"
+        revision = _playlist_revision(token, uid, kind)
+        diff = _playlist_change_diff_insert(track_id, album_id, at=0)
+        res = ym_request(
+            f"/users/{uid}/playlists/{urllib.parse.quote(kind)}/change",
+            token,
+            method="POST",
+            data={"kind": kind, "revision": revision, "diff": diff},
+        )
+        if not isinstance(res, dict):
+            return "Не удалось добавить трек в плейлист"
+        refresh_collections(force=True)
+        if str(state.get("previewColId")) == kind:
+            open_collection(kind)
+        return "Трек добавлен в плейлист"
+
+    if action == "playlist_remove_track" and value is not None:
+        uid = get_uid(token, state)
+        if not uid:
+            return "Ошибка аккаунта (проверь токен)"
+        kind = str(state.get("previewColId") or "").strip()
+        if not kind or kind == "likes":
+            return "Удалять треки можно только из пользовательского плейлиста"
+        try:
+            idx = int(value)
+        except ValueError:
+            return "Некорректный индекс трека"
+        tracks = state.get("previewTracks") or []
+        if idx < 0 or idx >= len(tracks):
+            return "Трек не найден"
+        revision = _playlist_revision(token, uid, kind)
+        diff = _playlist_change_diff_delete(idx, idx + 1)
+        res = ym_request(
+            f"/users/{uid}/playlists/{urllib.parse.quote(kind)}/change",
+            token,
+            method="POST",
+            data={"kind": kind, "revision": revision, "diff": diff},
+        )
+        if not isinstance(res, dict):
+            return "Не удалось удалить трек из плейлиста"
+        refresh_collections(force=True)
+        open_collection(kind)
+        return "Трек удалён из плейлиста"
 
     if action == "station" and value:
         if value == state.get("station") and state.get("queue"):
@@ -1014,6 +1257,16 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         if state.get("playMode") == "loop" and queue:
             return play_track_at(token, state, len(queue) - 1, record_history=False)
         return play_track_at(token, state, 0, record_history=False)
+
+    if action == "cycle_mode_to" and value in ("sequential", "loop", "shuffle"):
+        state["playMode"] = value
+        save_state(state)
+        labels = {
+            "sequential": "Режим: Поочерёдно",
+            "loop": "Режим: По кругу",
+            "shuffle": "Режим: Вперемешку",
+        }
+        return labels.get(value, "")
 
     if action == "cycle_mode":
         order = ["sequential", "loop", "shuffle"]

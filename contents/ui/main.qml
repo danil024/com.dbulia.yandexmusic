@@ -32,6 +32,7 @@ PlasmoidItem {
     property var recentArtists: []
     property var collections: [{ id: "likes", title: "Мне нравится", count: 0 }]
     property var collectionTracks: []
+    property string collectionTitle: "Мне нравится"
     property bool collectionDrawerOpen: false
     property int moodIndex: 0
     property int reloadSeq: 0
@@ -146,12 +147,19 @@ PlasmoidItem {
                     if (parsed.recentArtists !== undefined) {
                         root.recentArtists = parsed.recentArtists;
                     }
-                    if (parsed.collections !== undefined && parsed.collections.length > 0) {
+                    if (parsed.collections !== undefined) {
                         root.collections = parsed.collections;
                     }
                     if (parsed.collectionTracks !== undefined) {
                         root.collectionTracks = parsed.collectionTracks;
-                        root.collectionDrawerOpen = true;
+                        if (parsed.closeCollection) {
+                            root.collectionDrawerOpen = false;
+                        } else {
+                            root.collectionDrawerOpen = true;
+                        }
+                    }
+                    if (parsed.collectionTitle) {
+                        root.collectionTitle = parsed.collectionTitle;
                     }
                     if (parsed.message && parsed.message.length > 0) {
                         root.statusMsg = parsed.message;

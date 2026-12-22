@@ -44,5 +44,11 @@
         <entry name="accentColor" type="String">
             <default>#fa2d48</default>
         </entry>
+        <entry name="wheelApplyDelayMs" type="Int">
+            <default>1500</default>
+        </entry>
+        <entry name="sleepTimeoutMin" type="Int">
+            <default>40</default>
+        </entry>
     </group>
 </kcfg>

@@ -12,9 +12,254 @@ Item {
     property int reloadSeq: 0
     property string activeWaveTitle: ""
     property string activeStationId: "user:onyourwave"
-    property string drawerTitle: "Мне нравится"
+    readonly property string drawerTitle: fullRep.rootItem.collectionTitle || "Мне нравится"
     property int waveMenuTab: 0
     property double lastPrevClickMs: 0
+    property real wavePopupAnchorX: 0
+    property real wavePopupAnchorW: 0
+    property var waveChipBtnRef: null
+    property var moodChipBtnRef: null
+    property var collectionChipBtnRef: null
+    readonly property var waveChipBtn: waveChipBtnRef
+    readonly property var moodChipBtn: moodChipBtnRef
+    readonly property var collectionChipBtn: collectionChipBtnRef
+    property bool modePopupFromWheel: false
+
+    readonly property int wheelApplyDelayMs: Math.max(300, Plasmoid.configuration.wheelApplyDelayMs ?? 1500)
+    readonly property int sleepTimeoutMin: Math.max(1, Plasmoid.configuration.sleepTimeoutMin ?? 40)
+
+    property int wheelWaveIndex: -1
+    property int wheelMoodIndex: -1
+    property int wheelCollectionIndex: -1
+    property int wheelModeIndex: -1
+
+    function noteInteraction() {
+        sleepInactivityTimer.restart();
+    }
+
+    property real pendingVolume: -1
+    property double volumeUiBaseTs: 0
+    property real volumeUiFrom: 0
+    property real volumeUiTo: 0
+
+    function setVolumeSmooth(target) {
+        var v = Math.max(0, Math.min(1, target));
+        fullRep.volumeUiFrom = fullRep.rootItem.volume;
+        fullRep.volumeUiTo = v;
+        fullRep.volumeUiBaseTs = Date.now();
+        volumeAnim.stop();
+        volumeAnim.from = fullRep.volumeUiFrom;
+        volumeAnim.to = fullRep.volumeUiTo;
+        volumeAnim.start();
+        fullRep.pendingVolume = v;
+        volumeCommitTimer.restart();
+    }
+
+    NumberAnimation {
+        id: volumeAnim
+        target: fullRep.rootItem
+        property: "volume"
+        duration: 120
+        easing.type: Easing.OutCubic
+    }
+
+    Timer {
+        id: volumeCommitTimer
+        interval: 120
+        repeat: false
+        onTriggered: {
+            if (fullRep.pendingVolume < 0) return;
+            fullRep.rootItem.sendAction("volume", fullRep.pendingVolume.toFixed(2));
+            fullRep.pendingVolume = -1;
+        }
+    }
+
+    HoverHandler {
+        id: rootHover
+        onHoveredChanged: if (hovered) fullRep.noteInteraction()
+    }
+
+    function listFromWaves() {
+        var arr = [];
+        for (var i = 0; i < fullRep.baseWaves.length; i++) {
+            arr.push({
+                title: fullRep.baseWaves[i].title,
+                station: fullRep.baseWaves[i].station,
+                color: fullRep.baseWaves[i].color,
+                isArtist: false
+            });
+        }
+        var artists = fullRep.rootItem.recentArtists || [];
+        for (var j = 0; j < artists.length; j++) {
+            if (artists[j].name) {
+                arr.push({
+                    title: artists[j].name,
+                    station: "__in_style__:" + artists[j].name,
+                    color: "#bf5af2",
+                    isArtist: true
+                });
+            }
+        }
+        return arr;
+    }
+
+    function currentWaveListIndex() {
+        var list = listFromWaves();
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].station === fullRep.activeStationId) return i;
+        }
+        return 0;
+    }
+
+    function currentCollectionIndex() {
+        var cols = fullRep.rootItem.collections || [];
+        for (var i = 0; i < cols.length; i++) {
+            if ("collection:" + cols[i].id === fullRep.activeStationId) return i;
+        }
+        return 0;
+    }
+
+    function openWaveMenu(tab, anchorItem) {
+        var row = chipRow;
+        var p = anchorItem ? anchorItem.mapToItem(row, 0, 0) : {x: 0};
+        fullRep.wavePopupAnchorX = p.x;
+        fullRep.wavePopupAnchorW = anchorItem ? anchorItem.width : 0;
+        fullRep.waveMenuTab = tab;
+        if (!wavePopup.opened) wavePopup.open();
+    }
+
+    function wheelStep(deltaY) {
+        return deltaY > 0 ? -1 : (deltaY < 0 ? 1 : 0);
+    }
+
+    function wheelSelectWave(deltaY) {
+        var list = listFromWaves();
+        if (list.length === 0) return;
+        var step = wheelStep(deltaY);
+        if (step === 0) return;
+        noteInteraction();
+        if (fullRep.wheelWaveIndex < 0) fullRep.wheelWaveIndex = currentWaveListIndex();
+        fullRep.wheelWaveIndex = (fullRep.wheelWaveIndex + step + list.length) % list.length;
+        openWaveMenu(0, waveChipBtn);
+        waveApplyTimer.restart();
+    }
+
+    function wheelSelectMood(deltaY) {
+        var moods = fullRep.rootItem.moods || [];
+        if (moods.length === 0) return;
+        var step = wheelStep(deltaY);
+        if (step === 0) return;
+        noteInteraction();
+        if (fullRep.wheelMoodIndex < 0) fullRep.wheelMoodIndex = fullRep.rootItem.moodIndex;
+        fullRep.wheelMoodIndex = (fullRep.wheelMoodIndex + step + moods.length) % moods.length;
+        openWaveMenu(1, moodChipBtn);
+        moodApplyTimer.restart();
+    }
+
+    function wheelSelectCollection(deltaY) {
+        var cols = fullRep.rootItem.collections || [];
+        if (cols.length === 0) return;
+        var step = wheelStep(deltaY);
+        if (step === 0) return;
+        noteInteraction();
+        if (fullRep.wheelCollectionIndex < 0) fullRep.wheelCollectionIndex = currentCollectionIndex();
+        fullRep.wheelCollectionIndex = (fullRep.wheelCollectionIndex + step + cols.length) % cols.length;
+        openWaveMenu(2, collectionChipBtn);
+        collectionApplyTimer.restart();
+    }
+
+    function wheelSelectMode(deltaY) {
+        var order = ["sequential", "loop", "shuffle"];
+        var step = wheelStep(deltaY);
+        if (step === 0) return;
+        noteInteraction();
+        if (fullRep.wheelModeIndex < 0) {
+            var idx = order.indexOf(fullRep.rootItem.playMode);
+            fullRep.wheelModeIndex = idx >= 0 ? idx : 0;
+        }
+        fullRep.wheelModeIndex = (fullRep.wheelModeIndex + step + order.length) % order.length;
+        fullRep.modePopupFromWheel = true;
+        if (!modePopup.opened) modePopup.open();
+        modeApplyTimer.restart();
+    }
+
+    function applyWheelWave() {
+        var list = listFromWaves();
+        if (fullRep.wheelWaveIndex < 0 || fullRep.wheelWaveIndex >= list.length) return;
+        var item = list[fullRep.wheelWaveIndex];
+        fullRep.activeStationId = item.station;
+        if (item.isArtist) {
+            fullRep.activeWaveTitle = "В стиле: " + item.title;
+            fullRep.rootItem.sendAction("in_style", fullRep.playlistArg(item.title));
+        } else {
+            fullRep.activeWaveTitle = item.title;
+            fullRep.rootItem.sendAction("station", item.station);
+        }
+        wavePopup.close();
+        fullRep.wheelWaveIndex = -1;
+    }
+
+    function applyWheelMood() {
+        var moods = fullRep.rootItem.moods || [];
+        if (fullRep.wheelMoodIndex < 0 || fullRep.wheelMoodIndex >= moods.length) return;
+        var item = moods[fullRep.wheelMoodIndex];
+        fullRep.activeWaveTitle = item.label;
+        fullRep.activeStationId = item.station;
+        fullRep.rootItem.moodIndex = fullRep.wheelMoodIndex;
+        fullRep.rootItem.triggerStationSwitch();
+        wavePopup.close();
+        fullRep.wheelMoodIndex = -1;
+    }
+
+    function applyWheelCollection() {
+        var cols = fullRep.rootItem.collections || [];
+        if (fullRep.wheelCollectionIndex < 0 || fullRep.wheelCollectionIndex >= cols.length) return;
+        var item = cols[fullRep.wheelCollectionIndex];
+        fullRep.rootItem.collectionTitle = item.title;
+        fullRep.activeWaveTitle = item.title;
+        fullRep.activeStationId = "collection:" + item.id;
+        if (!fullRep.rootItem.hasToken) {
+            fullRep.rootItem.collectionTracks = [];
+            fullRep.rootItem.collectionDrawerOpen = true;
+        } else {
+            fullRep.rootItem.sendAction("collection_list", item.id);
+        }
+        wavePopup.close();
+        fullRep.wheelCollectionIndex = -1;
+    }
+
+    function ensureVisible(view, idx) {
+        if (!view || idx < 0) return;
+        if (idx < view.indexAt(1, view.contentY + 1) || idx > view.indexAt(1, view.contentY + view.height - 1)) {
+            view.positionViewAtIndex(idx, ListView.Contain);
+        }
+    }
+
+    Connections {
+        target: fullRep
+        function onWheelWaveIndexChanged() {
+            if (fullRep.waveMenuTab === 0 && waveListView)
+                fullRep.ensureVisible(waveListView, fullRep.wheelWaveIndex);
+        }
+        function onWheelMoodIndexChanged() {
+            if (fullRep.waveMenuTab === 1 && moodListView)
+                fullRep.ensureVisible(moodListView, fullRep.wheelMoodIndex);
+        }
+        function onWheelCollectionIndexChanged() {
+            if (fullRep.waveMenuTab === 2 && collectionListView)
+                fullRep.ensureVisible(collectionListView, fullRep.wheelCollectionIndex);
+        }
+    }
+
+    function applyWheelMode() {
+        var order = ["sequential", "loop", "shuffle"];
+        if (fullRep.wheelModeIndex < 0 || fullRep.wheelModeIndex >= order.length) return;
+        fullRep.rootItem.playMode = order[fullRep.wheelModeIndex];
+        fullRep.rootItem.sendAction("cycle_mode_to", order[fullRep.wheelModeIndex]);
+        fullRep.wheelModeIndex = -1;
+        fullRep.modePopupFromWheel = false;
+        modePopup.close();
+    }
 
     Layout.minimumWidth: Kirigami.Units.gridUnit * 16
     Layout.minimumHeight: Kirigami.Units.gridUnit * 4.5
@@ -26,8 +271,21 @@ Item {
         ? Math.max(0.75, Math.min(2.0, width / (Kirigami.Units.gridUnit * 40)))
         : Math.max(0.6, Math.min(2.2, (Plasmoid.configuration.manualScale ?? 100) / 100.0))
 
-    readonly property color accent: "#f5b841"
+    readonly property color accent: Kirigami.Theme.highlightColor
+    readonly property color menuBg: Qt.rgba(Kirigami.Theme.backgroundColor.r, Kirigami.Theme.backgroundColor.g, Kirigami.Theme.backgroundColor.b, 0.96)
+    readonly property color menuBgAlt: Qt.rgba(Kirigami.Theme.alternateBackgroundColor.r, Kirigami.Theme.alternateBackgroundColor.g, Kirigami.Theme.alternateBackgroundColor.b, 0.92)
+    readonly property color menuText: Kirigami.Theme.textColor
+    readonly property color menuSubText: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.56)
+    readonly property color menuHighlight: Kirigami.Theme.highlightColor
+    readonly property color menuHighlightText: Kirigami.Theme.highlightedTextColor
+    readonly property color menuBorder: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.10)
+    readonly property color menuSeparator: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.08)
+    readonly property color menuHover: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.06)
+    readonly property color menuActive: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.14)
+    readonly property int menuRadius: Math.round(16 * fullRep.uiScale)
     readonly property color waveColor: fullRep.rootItem.moods[fullRep.rootItem.moodIndex].color
+    readonly property bool managingUserPlaylist: fullRep.activeStationId.indexOf("collection:") === 0
+        && fullRep.activeStationId !== "collection:likes"
     readonly property bool showCover: Plasmoid.configuration.showCover ?? true
     readonly property bool showProgress: Plasmoid.configuration.showProgress ?? true
     readonly property bool showVolume: Plasmoid.configuration.showVolume ?? true
@@ -47,6 +305,17 @@ Item {
         { title: "Танцевальная", station: "genre:dance", color: "#ffd60a" },
         { title: "Поп", station: "genre:pop", color: "#ff375f" }
     ]
+
+    function openPlaylistDialog(mode, kind, currentTitle) {
+        playlistDialog.editMode = mode || "create";
+        playlistDialog.editKind = kind || "";
+        playlistDialog.editTitle = currentTitle || "";
+        playlistDialog.open();
+    }
+
+    function playlistArg(text) {
+        return "\"" + String(text || "").replace(/["\\]/g, "").replace(/[\r\n]+/g, " ").trim() + "\"";
+    }
 
     function togglePlayPause() {
         if (fullRep.rootItem.playbackStatus === "Playing") {
@@ -87,6 +356,12 @@ Item {
         }
     }
 
+    function showVolumePopupFromWheel() {
+        volCloseTimer.interval = fullRep.wheelApplyDelayMs;
+        if (!volPopup.opened) volPopup.open();
+        volCloseTimer.restart();
+    }
+
     function updateVolumePopupState() {
         if (volBtnHover.hovered || volPopupHover.hovered || volDragMouse.pressed) {
             volCloseTimer.stop();
@@ -94,8 +369,57 @@ Item {
                 volPopup.open();
             }
         } else {
+            // Не перебиваем длинную задержку после колесика коротким hover-таймером.
+            if (volCloseTimer.interval < 250) volCloseTimer.interval = 250;
             volCloseTimer.restart();
         }
+    }
+
+    // Timers for wheel selection (apply after pause)
+    Timer {
+        id: sleepInactivityTimer
+        interval: Math.max(1, fullRep.sleepTimeoutMin) * 60 * 1000
+        repeat: false
+        running: fullRep.rootItem.playbackStatus === "Playing"
+        onTriggered: {
+            if (fullRep.rootItem.playbackStatus === "Playing") {
+                fullRep.rootItem.statusMsg = "Пауза: таймер сна (" + fullRep.sleepTimeoutMin + " мин)";
+                fullRep.rootItem.sendAction("pause");
+            }
+        }
+    }
+
+    // Удерживание курсора над виджетом тоже считается активностью.
+    Timer {
+        interval: 5000
+        repeat: true
+        running: rootHover.hovered && fullRep.rootItem.playbackStatus === "Playing"
+        onTriggered: fullRep.noteInteraction()
+    }
+
+    Timer {
+        id: waveApplyTimer
+        interval: fullRep.wheelApplyDelayMs
+        repeat: false
+        onTriggered: fullRep.applyWheelWave()
+    }
+    Timer {
+        id: moodApplyTimer
+        interval: fullRep.wheelApplyDelayMs
+        repeat: false
+        onTriggered: fullRep.applyWheelMood()
+    }
+    Timer {
+        id: collectionApplyTimer
+        interval: fullRep.wheelApplyDelayMs
+        repeat: false
+        onTriggered: fullRep.applyWheelCollection()
+    }
+    Timer {
+        id: modeApplyTimer
+        interval: fullRep.wheelApplyDelayMs
+        repeat: false
+        onTriggered: fullRep.applyWheelMode()
     }
 
     Timer {
@@ -106,6 +430,8 @@ Item {
             if (!volBtnHover.hovered && !volPopupHover.hovered && !volDragMouse.pressed) {
                 volPopup.close();
             }
+            // Возвращаем короткую задержку для обычного hover-поведения.
+            volCloseTimer.interval = 180;
         }
     }
 
@@ -115,6 +441,40 @@ Item {
         width: parent.width
         height: Math.min(parent.height, Math.round(Kirigami.Units.gridUnit * 6.4 * fullRep.uiScale))
         anchors.centerIn: parent
+
+        // Колёсико по всему виджету: громкость по умолчанию; на кнопках выбора — переключение пунктов.
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: (event) => {
+                if (wavePopup.opened || collectionPopup.opened || modePopup.opened || playlistDialog.opened) return;
+                if (waveChipBtn.hovered) {
+                    fullRep.wheelSelectWave(event.angleDelta.y);
+                    return;
+                }
+                if (moodChipBtn.hovered) {
+                    fullRep.wheelSelectMood(event.angleDelta.y);
+                    return;
+                }
+                if (collectionChipBtn.hovered) {
+                    fullRep.wheelSelectCollection(event.angleDelta.y);
+                    return;
+                }
+                if (modeBtn.hovered) {
+                    fullRep.wheelSelectMode(event.angleDelta.y);
+                    return;
+                }
+                // В любой другой точке плазмоида — громкость.
+                fullRep.noteInteraction();
+                var dy = event.pixelDelta && event.pixelDelta.y !== 0 ? event.pixelDelta.y : event.angleDelta.y;
+                if (dy === 0) return;
+                // Плавнее: небольшой шаг + анимация, а в backend шлём не чаще чем раз в 120мс.
+                var step = Math.max(-0.08, Math.min(0.08, dy / 1200));
+                if (Math.abs(step) < 0.01) step = dy > 0 ? 0.01 : -0.01;
+                var base = (volumeAnim.running ? fullRep.volumeUiTo : fullRep.rootItem.volume);
+                fullRep.setVolumeSmooth(base + step);
+                fullRep.showVolumePopupFromWheel();
+            }
+        }
 
     // Media Pill Frosted Glass Backdrop
     Rectangle {
@@ -591,7 +951,7 @@ Item {
                     onClicked: fullRep.toggleMute()
                     background: Rectangle {
                         radius: width / 2
-                        color: (volBtnHover.hovered || volPopup.opened) ? "#24ffffff" : "transparent"
+                        color: (volBtnHover.hovered || volPopup.opened) ? fullRep.menuHover : "transparent"
                     }
 
                     HoverHandler {
@@ -600,11 +960,16 @@ Item {
                     }
 
                     WheelHandler {
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                         onWheel: (event) => {
-                            var step = event.angleDelta.y > 0 ? 0.05 : -0.05;
-                            var v = Math.max(0, Math.min(1, fullRep.rootItem.volume + step));
-                            fullRep.rootItem.volume = v;
-                            fullRep.rootItem.sendAction("volume", v.toFixed(2));
+                            fullRep.noteInteraction();
+                            var dy = event.pixelDelta && event.pixelDelta.y !== 0 ? event.pixelDelta.y : event.angleDelta.y;
+                            if (dy === 0) return;
+                            var step = Math.max(-0.08, Math.min(0.08, dy / 1200));
+                            if (Math.abs(step) < 0.01) step = dy > 0 ? 0.01 : -0.01;
+                            var base = (volumeAnim.running ? fullRep.volumeUiTo : fullRep.rootItem.volume);
+                            fullRep.setVolumeSmooth(base + step);
+                            fullRep.showVolumePopupFromWheel();
                         }
                     }
 
@@ -651,22 +1016,38 @@ Item {
                         }
                     }
 
-                    // Compact vertical volume bar popup on hover
+                    // Apple-like compact volume popup
                     QQC2.Popup {
                         id: volPopup
                         parent: volBtn
                         x: Math.round((volBtn.width - width) / 2)
-                        y: -height - Math.round(6 * fullRep.uiScale)
-                        width: Math.round(34 * fullRep.uiScale)
-                        height: Math.round(108 * fullRep.uiScale)
-                        padding: 0
+                        y: -height - Math.round(10 * fullRep.uiScale)
+                        width: Math.round(44 * fullRep.uiScale)
+                        height: Math.round(142 * fullRep.uiScale)
+                        padding: Math.round(8 * fullRep.uiScale)
                         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutsideParent
+                        enter: Transition {
+                            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 110 }
+                            NumberAnimation { property: "scale"; from: 0.96; to: 1; duration: 130; easing.type: Easing.OutCubic }
+                        }
+                        exit: Transition {
+                            NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 80 }
+                        }
 
                         background: Rectangle {
-                            radius: width / 2
-                            color: "#f21e2028"
+                            radius: Math.round(16 * fullRep.uiScale)
+                            color: fullRep.menuBg
                             border.width: 1
-                            border.color: "#32ffffff"
+                            border.color: fullRep.menuBorder
+
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.margins: 1
+                                radius: Math.max(0, parent.radius - 1)
+                                color: "transparent"
+                                border.width: 1
+                                border.color: Qt.rgba(1, 1, 1, 0.06)
+                            }
                         }
 
                         contentItem: Item {
@@ -679,45 +1060,48 @@ Item {
 
                             ColumnLayout {
                                 anchors.fill: parent
-                                anchors.topMargin: Math.round(8 * fullRep.uiScale)
-                                anchors.bottomMargin: Math.round(8 * fullRep.uiScale)
-                                spacing: Math.round(4 * fullRep.uiScale)
+                                spacing: Math.round(8 * fullRep.uiScale)
 
                                 QQC2.Label {
                                     Layout.alignment: Qt.AlignHCenter
-                                    text: Math.round(fullRep.rootItem.volume * 100)
-                                    color: "#c8c8d0"
-                                    font.pixelSize: Math.max(8, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.76 * fullRep.uiScale))
+                                    text: Math.round(fullRep.rootItem.volume * 100) + "%"
+                                    color: fullRep.menuSubText
+                                    font.weight: Font.Medium
+                                    font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.78 * fullRep.uiScale))
                                 }
 
                                 Item {
                                     id: vTrackArea
                                     Layout.fillHeight: true
                                     Layout.alignment: Qt.AlignHCenter
-                                    width: Math.round(22 * fullRep.uiScale)
+                                    width: Math.round(24 * fullRep.uiScale)
 
                                     Rectangle {
                                         anchors.horizontalCenter: parent.horizontalCenter
-                                        width: Math.max(4, Math.round(5 * fullRep.uiScale))
+                                        width: Math.max(5, Math.round(6 * fullRep.uiScale))
                                         height: parent.height
                                         radius: width / 2
-                                        color: "#2effffff"
+                                        color: Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.12)
 
                                         Rectangle {
                                             anchors.bottom: parent.bottom
                                             width: parent.width
                                             height: Math.round(parent.height * Math.max(0, Math.min(1, fullRep.rootItem.volume)))
                                             radius: width / 2
-                                            color: "#ffffff"
+                                            color: fullRep.menuHighlight
+                                            Behavior on height { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                                         }
 
                                         Rectangle {
-                                            width: Math.round(11 * fullRep.uiScale)
+                                            width: Math.round(14 * fullRep.uiScale)
                                             height: width
                                             radius: width / 2
                                             color: "#ffffff"
+                                            border.width: 1
+                                            border.color: Qt.rgba(0, 0, 0, 0.12)
                                             anchors.horizontalCenter: parent.horizontalCenter
                                             y: Math.max(0, Math.min(parent.height - height, parent.height * (1 - fullRep.rootItem.volume) - height / 2))
+                                            Behavior on y { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                                         }
                                     }
 
@@ -749,10 +1133,15 @@ Item {
 
                 // Play Mode: Поочерёдно -> По кругу -> Вперемешку
                 QQC2.ToolButton {
+                    id: modeBtn
                     implicitWidth: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
                     implicitHeight: implicitWidth
                     padding: 0
                     onClicked: fullRep.cyclePlayMode()
+                    WheelHandler {
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        onWheel: (event) => fullRep.wheelSelectMode(event.angleDelta.y)
+                    }
                     QQC2.ToolTip.visible: hovered
                     QQC2.ToolTip.text: fullRep.rootItem.playMode === "loop"
                         ? "Режим: По кругу"
@@ -831,6 +1220,71 @@ Item {
                     }
                 }
 
+                // Compact play-mode selector shown while wheel-scrolling
+                QQC2.Popup {
+                    id: modePopup
+                    parent: modeBtn
+                    x: Math.round((modeBtn.width - width) / 2)
+                    y: modeBtn.height + Math.round(6 * fullRep.uiScale)
+                    width: Math.round(Kirigami.Units.gridUnit * 8.5 * fullRep.uiScale)
+                    height: implicitHeight
+                    padding: Math.round(8 * fullRep.uiScale)
+                    closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+                    onClosed: fullRep.modePopupFromWheel = false
+                    background: Rectangle {
+                        radius: fullRep.menuRadius
+                        color: fullRep.menuBg
+                        border.width: 1
+                        border.color: fullRep.menuBorder
+                    }
+                    contentItem: ColumnLayout {
+                        spacing: Math.round(2 * fullRep.uiScale)
+                        Repeater {
+                            model: [
+                                { id: "sequential", label: "Поочерёдно" },
+                                { id: "loop", label: "По кругу" },
+                                { id: "shuffle", label: "Вперемешку" }
+                            ]
+                            delegate: QQC2.ItemDelegate {
+                                required property var modelData
+                                required property int index
+                                readonly property bool selected: fullRep.rootItem.playMode === modelData.id
+                                readonly property bool preview: fullRep.wheelModeIndex === index
+                                Layout.fillWidth: true
+                                implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.8 * fullRep.uiScale)
+                                padding: Math.round(6 * fullRep.uiScale)
+                                onClicked: {
+                                    fullRep.wheelModeIndex = -1;
+                                    fullRep.rootItem.playMode = modelData.id;
+                                    fullRep.rootItem.sendAction("cycle_mode_to", modelData.id);
+                                    modePopup.close();
+                                }
+                                background: Rectangle {
+                                    radius: Math.round(8 * fullRep.uiScale)
+                                    color: parent.down || preview ? fullRep.menuActive : (selected ? Qt.rgba(fullRep.menuHighlight.r, fullRep.menuHighlight.g, fullRep.menuHighlight.b, 0.10) : "transparent")
+                                }
+                                contentItem: RowLayout {
+                                    spacing: Math.round(8 * fullRep.uiScale)
+                                    QQC2.Label {
+                                        Layout.fillWidth: true
+                                        text: modelData.label
+                                        color: fullRep.menuText
+                                        font.weight: selected || preview ? Font.Medium : Font.Normal
+                                        font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * fullRep.uiScale)
+                                    }
+                                    Kirigami.Icon {
+                                        Layout.preferredWidth: Math.round(Kirigami.Units.gridUnit * 0.8 * fullRep.uiScale)
+                                        Layout.preferredHeight: Layout.preferredWidth
+                                        source: "checkmark"
+                                        color: fullRep.menuHighlight
+                                        visible: selected || preview
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Settings Gear
                 QQC2.ToolButton {
                     implicitWidth: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
@@ -892,6 +1346,12 @@ Item {
                             || (modelData.tab === 1 && fullRep.activeStationId.indexOf("mood:") === 0)
                             || (modelData.tab === 0 && fullRep.activeStationId.indexOf("collection:") !== 0 && fullRep.activeStationId.indexOf("mood:") !== 0)
                         readonly property bool chipActive: isTabOpen || isModeActive
+                        // expose refs for wheel handlers
+                        Component.onCompleted: {
+                            if (modelData.tab === 0) fullRep.waveChipBtnRef = navChip;
+                            if (modelData.tab === 1) fullRep.moodChipBtnRef = navChip;
+                            if (modelData.tab === 2) fullRep.collectionChipBtnRef = navChip;
+                        }
 
                         implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.48 * fullRep.uiScale)
                         implicitWidth: navLbl.implicitWidth + Math.round(18 * fullRep.uiScale)
@@ -900,26 +1360,39 @@ Item {
                             if (wavePopup.opened && fullRep.waveMenuTab === modelData.tab) {
                                 wavePopup.close();
                             } else {
+                                var p = navChip.mapToItem(chipRow, 0, 0);
+                                fullRep.wavePopupAnchorX = p.x;
+                                fullRep.wavePopupAnchorW = navChip.width;
                                 fullRep.waveMenuTab = modelData.tab;
                                 if (!wavePopup.opened) {
                                     wavePopup.open();
                                 }
                             }
                         }
+                        WheelHandler {
+                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            onWheel: (event) => {
+                                if (navChip.modelData.tab === 0) fullRep.wheelSelectWave(event.angleDelta.y);
+                                else if (navChip.modelData.tab === 1) fullRep.wheelSelectMood(event.angleDelta.y);
+                                else fullRep.wheelSelectCollection(event.angleDelta.y);
+                            }
+                        }
                         background: Rectangle {
                             radius: height / 2
                             color: navChip.chipActive
-                                ? Qt.rgba(fullRep.accent.r, fullRep.accent.g, fullRep.accent.b, navChip.hovered ? 0.22 : 0.14)
-                                : (navChip.hovered ? "#22ffffff" : "#14ffffff")
+                                ? Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, navChip.hovered ? 0.16 : 0.12)
+                                : (navChip.hovered ? Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.08) : Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.05))
                             border.width: 1
-                            border.color: navChip.chipActive ? Qt.rgba(fullRep.accent.r, fullRep.accent.g, fullRep.accent.b, 0.85) : "#22ffffff"
+                            border.color: navChip.chipActive
+                                ? Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.18)
+                                : Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.10)
                         }
                         contentItem: QQC2.Label {
                             id: navLbl
                             text: navChip.modelData.label
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
-                            color: navChip.chipActive ? fullRep.accent : "#d8d8de"
+                            color: navChip.chipActive ? fullRep.menuText : fullRep.menuSubText
                             font.weight: navChip.chipActive ? Font.DemiBold : Font.Normal
                             font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.86 * fullRep.uiScale))
                         }
@@ -934,49 +1407,61 @@ Item {
     QQC2.Popup {
         id: wavePopup
         parent: chipRow
-        x: Math.round(chipRow.width - width)
-        y: -height - Math.round(8 * fullRep.uiScale)
-        width: Math.round(Kirigami.Units.gridUnit * 17 * fullRep.uiScale)
-        height: Math.round(Kirigami.Units.gridUnit * 15 * fullRep.uiScale)
+        x: Math.max(0, Math.min(chipRow.width - width, Math.round(fullRep.wavePopupAnchorX + (fullRep.wavePopupAnchorW - width) / 2)))
+        y: -height - Math.round(10 * fullRep.uiScale)
+        width: Math.round(Kirigami.Units.gridUnit * 15.5 * fullRep.uiScale)
+        height: Math.min(Math.round(Kirigami.Units.gridUnit * 13 * fullRep.uiScale), Math.round(implicitContentHeight + topPadding + bottomPadding))
         padding: Math.round(10 * fullRep.uiScale)
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+        enter: Transition {
+            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 120 }
+            NumberAnimation { property: "scale"; from: 0.97; to: 1; duration: 130; easing.type: Easing.OutCubic }
+        }
+        exit: Transition {
+            NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 80 }
+        }
 
         background: Rectangle {
-            radius: Math.round(16 * fullRep.uiScale)
-            color: "#f41b1c22"
+            radius: fullRep.menuRadius
+            color: fullRep.menuBg
             border.width: 1
-            border.color: "#2effffff"
+            border.color: fullRep.menuBorder
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: 1
+                radius: Math.max(0, parent.radius - 1)
+                color: "transparent"
+                border.width: 1
+                border.color: Qt.rgba(1, 1, 1, 0.06)
+            }
         }
 
         contentItem: ColumnLayout {
-            spacing: Math.round(8 * fullRep.uiScale)
+            spacing: Math.round(6 * fullRep.uiScale)
 
-            // Segmented Tabs: Волны | Настроение | Коллекция
             RowLayout {
                 Layout.fillWidth: true
-                spacing: Math.round(4 * fullRep.uiScale)
+                spacing: Math.round(6 * fullRep.uiScale)
 
-                Repeater {
-                    model: ["Волны", "Настроение", "Коллекция"]
-                    delegate: QQC2.Button {
-                        required property string modelData
-                        required property int index
-                        Layout.fillWidth: true
-                        implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.55 * fullRep.uiScale)
-                        onClicked: fullRep.waveMenuTab = index
-                        background: Rectangle {
-                            radius: Math.round(8 * fullRep.uiScale)
-                            color: fullRep.waveMenuTab === index ? "#2cffffff" : (parent.hovered ? "#18ffffff" : "transparent")
-                        }
-                        contentItem: QQC2.Label {
-                            text: modelData
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                            color: fullRep.waveMenuTab === index ? "#ffffff" : "#aeaeb2"
-                            font.weight: fullRep.waveMenuTab === index ? Font.DemiBold : Font.Normal
-                            font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.88 * fullRep.uiScale))
-                        }
-                    }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    text: fullRep.waveMenuTab === 0 ? "Волны" : (fullRep.waveMenuTab === 1 ? "Настроение" : "Коллекция")
+                    color: fullRep.menuSubText
+                    font.weight: Font.DemiBold
+                    font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9 * fullRep.uiScale))
+                }
+
+                QQC2.ToolButton {
+                    id: createPlaylistBtn
+                    visible: fullRep.waveMenuTab === 2 && fullRep.rootItem.hasToken
+                    icon.name: "list-add"
+                    implicitWidth: Math.round(Kirigami.Units.gridUnit * 1.5 * fullRep.uiScale)
+                    implicitHeight: implicitWidth
+                    padding: 0
+                    QQC2.ToolTip.visible: hovered
+                    QQC2.ToolTip.text: "Создать плейлист"
+                    onClicked: fullRep.openPlaylistDialog("create", "", "")
                 }
             }
 
@@ -990,8 +1475,9 @@ Item {
                 QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
 
                 ListView {
+                    id: waveListView
                     width: parent.width
-                    spacing: Math.round(3 * fullRep.uiScale)
+                    spacing: Math.round(2 * fullRep.uiScale)
                     model: {
                         var arr = [];
                         for (var i = 0; i < fullRep.baseWaves.length; i++) {
@@ -1017,50 +1503,51 @@ Item {
                         }
                         return arr;
                     }
-                    delegate: Rectangle {
+                    delegate: QQC2.ItemDelegate {
                         required property var modelData
+                        required property int index
+                        readonly property bool selected: fullRep.activeStationId === modelData.station
+                        readonly property bool wheelPreview: fullRep.waveMenuTab === 0 && fullRep.wheelWaveIndex === index
                         width: ListView.view.width
-                        height: Math.round(Kirigami.Units.gridUnit * 2.0 * fullRep.uiScale)
-                        radius: Math.round(9 * fullRep.uiScale)
-                        color: fullRep.activeStationId === modelData.station ? "#28ffffff" : (wMouse.containsMouse ? "#18ffffff" : "transparent")
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: Math.round(8 * fullRep.uiScale)
-                            anchors.rightMargin: Math.round(8 * fullRep.uiScale)
+                        implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
+                        onClicked: {
+                            wavePopup.close();
+                            fullRep.activeStationId = modelData.station;
+                            if (modelData.isArtist) {
+                                fullRep.activeWaveTitle = "В стиле: " + modelData.title;
+                                fullRep.rootItem.sendAction("in_style", "\"" + modelData.title.replace(/"/g, "") + "\"");
+                            } else {
+                                fullRep.activeWaveTitle = modelData.title;
+                                fullRep.rootItem.sendAction("station", modelData.station);
+                            }
+                        }
+                        padding: Math.round(6 * fullRep.uiScale)
+                        background: Rectangle {
+                            radius: Math.round(8 * fullRep.uiScale)
+                            color: parent.down || wheelPreview ? fullRep.menuActive : (parent.hovered || parent.highlighted ? fullRep.menuHover : "transparent")
+                        }
+                        contentItem: RowLayout {
                             spacing: Math.round(8 * fullRep.uiScale)
-
                             Rectangle {
-                                width: Math.round(8 * fullRep.uiScale)
-                                height: width
+                                Layout.preferredWidth: Math.round(8 * fullRep.uiScale)
+                                Layout.preferredHeight: Layout.preferredWidth
                                 radius: width / 2
                                 color: modelData.color
                             }
-
                             QQC2.Label {
                                 Layout.fillWidth: true
                                 text: modelData.sub.length > 0 ? (modelData.title + " · " + modelData.sub) : modelData.title
-                                color: "#ffffff"
-                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.92 * fullRep.uiScale))
+                                color: fullRep.menuText
+                                font.weight: selected ? Font.Medium : Font.Normal
+                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9 * fullRep.uiScale))
                                 elide: Text.ElideRight
                             }
-                        }
-
-                        MouseArea {
-                            id: wMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                wavePopup.close();
-                                fullRep.activeStationId = modelData.station;
-                                if (modelData.isArtist) {
-                                    fullRep.activeWaveTitle = "В стиле: " + modelData.title;
-                                    fullRep.rootItem.sendAction("in_style", "\"" + modelData.title.replace(/"/g, "") + "\"");
-                                } else {
-                                    fullRep.activeWaveTitle = modelData.title;
-                                    fullRep.rootItem.sendAction("station", modelData.station);
-                                }
+                            Kirigami.Icon {
+                                Layout.preferredWidth: Math.round(Kirigami.Units.gridUnit * 0.72 * fullRep.uiScale)
+                                Layout.preferredHeight: Layout.preferredWidth
+                                source: "checkmark"
+                                color: fullRep.menuHighlight
+                                visible: selected
                             }
                         }
                     }
@@ -1077,50 +1564,51 @@ Item {
                 QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
 
                 ListView {
+                    id: moodListView
                     width: parent.width
-                    spacing: Math.round(3 * fullRep.uiScale)
+                    spacing: Math.round(2 * fullRep.uiScale)
                     model: fullRep.rootItem.moods
-                    delegate: Rectangle {
+                    delegate: QQC2.ItemDelegate {
                         required property var modelData
                         required property int index
+                        readonly property bool selected: fullRep.rootItem.moodIndex === index
+                        readonly property bool wheelPreview: fullRep.waveMenuTab === 1 && fullRep.wheelMoodIndex === index
                         width: ListView.view.width
-                        height: Math.round(Kirigami.Units.gridUnit * 2.0 * fullRep.uiScale)
-                        radius: Math.round(9 * fullRep.uiScale)
-                        color: fullRep.rootItem.moodIndex === index ? "#28ffffff" : (mMouse.containsMouse ? "#18ffffff" : "transparent")
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: Math.round(8 * fullRep.uiScale)
-                            anchors.rightMargin: Math.round(8 * fullRep.uiScale)
+                        implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
+                        onClicked: {
+                            wavePopup.close();
+                            fullRep.activeWaveTitle = modelData.label;
+                            fullRep.activeStationId = modelData.station;
+                            fullRep.rootItem.moodIndex = index;
+                            fullRep.rootItem.triggerStationSwitch();
+                        }
+                        padding: Math.round(6 * fullRep.uiScale)
+                        background: Rectangle {
+                            radius: Math.round(8 * fullRep.uiScale)
+                            color: parent.down || wheelPreview ? fullRep.menuActive : (parent.hovered || parent.highlighted ? fullRep.menuHover : "transparent")
+                        }
+                        contentItem: RowLayout {
                             spacing: Math.round(8 * fullRep.uiScale)
-
                             Rectangle {
-                                width: Math.round(8 * fullRep.uiScale)
-                                height: width
+                                Layout.preferredWidth: Math.round(8 * fullRep.uiScale)
+                                Layout.preferredHeight: Layout.preferredWidth
                                 radius: width / 2
                                 color: modelData.color
                             }
-
                             QQC2.Label {
                                 Layout.fillWidth: true
                                 text: modelData.label
-                                color: "#ffffff"
-                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.92 * fullRep.uiScale))
+                                color: fullRep.menuText
+                                font.weight: selected ? Font.Medium : Font.Normal
+                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9 * fullRep.uiScale))
                                 elide: Text.ElideRight
                             }
-                        }
-
-                        MouseArea {
-                            id: mMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                wavePopup.close();
-                                fullRep.activeWaveTitle = modelData.label;
-                                fullRep.activeStationId = modelData.station;
-                                fullRep.rootItem.moodIndex = index;
-                                fullRep.rootItem.triggerStationSwitch();
+                            Kirigami.Icon {
+                                Layout.preferredWidth: Math.round(Kirigami.Units.gridUnit * 0.72 * fullRep.uiScale)
+                                Layout.preferredHeight: Layout.preferredWidth
+                                source: "checkmark"
+                                color: fullRep.menuHighlight
+                                visible: selected
                             }
                         }
                     }
@@ -1137,49 +1625,188 @@ Item {
                 QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
 
                 ListView {
+                    id: collectionListView
                     width: parent.width
                     spacing: Math.round(3 * fullRep.uiScale)
                     model: fullRep.rootItem.collections || [{ id: "likes", title: "Мне нравится", count: 0 }]
-                    delegate: Rectangle {
+                    delegate: QQC2.ItemDelegate {
+                        id: collectionItem
                         required property var modelData
+                        required property int index
+                        readonly property bool selected: fullRep.activeStationId === "collection:" + modelData.id
+                        readonly property bool wheelPreview: fullRep.waveMenuTab === 2 && fullRep.wheelCollectionIndex === index
                         width: ListView.view.width
-                        height: Math.round(Kirigami.Units.gridUnit * 2.0 * fullRep.uiScale)
-                        radius: Math.round(9 * fullRep.uiScale)
-                        color: cMouse.containsMouse ? "#18ffffff" : "transparent"
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: Math.round(8 * fullRep.uiScale)
-                            anchors.rightMargin: Math.round(8 * fullRep.uiScale)
+                        implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
+                        onClicked: {
+                            wavePopup.close();
+                            fullRep.rootItem.collectionTitle = modelData.title;
+                            fullRep.activeWaveTitle = modelData.title;
+                            fullRep.activeStationId = "collection:" + modelData.id;
+                            if (!fullRep.rootItem.hasToken) {
+                                fullRep.rootItem.collectionTracks = [];
+                                fullRep.rootItem.collectionDrawerOpen = true;
+                            } else {
+                                fullRep.rootItem.sendAction("collection_list", modelData.id);
+                            }
+                        }
+                        padding: Math.round(6 * fullRep.uiScale)
+                        background: Rectangle {
+                            radius: Math.round(8 * fullRep.uiScale)
+                            color: parent.down || wheelPreview ? fullRep.menuActive : (parent.hovered || parent.highlighted ? fullRep.menuHover : "transparent")
+                        }
+                        contentItem: RowLayout {
                             spacing: Math.round(8 * fullRep.uiScale)
-
+                            Kirigami.Icon {
+                                Layout.preferredWidth: Math.round(Kirigami.Units.gridUnit * 0.82 * fullRep.uiScale)
+                                Layout.preferredHeight: Layout.preferredWidth
+                                source: modelData.id === "likes" ? "favorite" : "folder-symbolic"
+                                color: selected ? fullRep.menuHighlight : fullRep.menuSubText
+                            }
                             QQC2.Label {
                                 Layout.fillWidth: true
                                 text: modelData.count > 0 ? (modelData.title + " (" + modelData.count + ")") : modelData.title
-                                color: "#ffffff"
-                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.92 * fullRep.uiScale))
+                                color: fullRep.menuText
+                                font.weight: selected ? Font.Medium : Font.Normal
+                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9 * fullRep.uiScale))
                                 elide: Text.ElideRight
                             }
-                        }
-
-                        MouseArea {
-                            id: cMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                wavePopup.close();
-                                fullRep.drawerTitle = modelData.title;
-                                fullRep.activeWaveTitle = modelData.title;
-                                fullRep.activeStationId = "collection:" + modelData.id;
-                                if (!fullRep.rootItem.hasToken) {
-                                    fullRep.rootItem.collectionTracks = [];
-                                    fullRep.rootItem.collectionDrawerOpen = true;
-                                } else {
-                                    fullRep.rootItem.sendAction("collection_list", modelData.id);
-                                }
+                            Kirigami.Icon {
+                                Layout.preferredWidth: Math.round(Kirigami.Units.gridUnit * 0.72 * fullRep.uiScale)
+                                Layout.preferredHeight: Layout.preferredWidth
+                                source: "checkmark"
+                                color: fullRep.menuHighlight
+                                visible: selected
+                            }
+                            QQC2.ToolButton {
+                                id: renamePlaylistBtn
+                                visible: modelData.id !== "likes" && fullRep.rootItem.hasToken
+                                icon.name: "edit-entry"
+                                implicitWidth: Math.round(Kirigami.Units.gridUnit * 1.35 * fullRep.uiScale)
+                                implicitHeight: implicitWidth
+                                padding: 0
+                                z: 2
+                                opacity: renamePlaylistBtn.hovered || collectionItem.hovered ? 1 : 0.5
+                                QQC2.ToolTip.visible: hovered
+                                QQC2.ToolTip.text: "Переименовать плейлист"
+                                onClicked: fullRep.openPlaylistDialog("rename", String(modelData.id), String(modelData.title))
+                            }
+                            QQC2.ToolButton {
+                                id: deletePlaylistBtn
+                                visible: modelData.id !== "likes" && fullRep.rootItem.hasToken
+                                icon.name: "edit-delete"
+                                implicitWidth: Math.round(Kirigami.Units.gridUnit * 1.35 * fullRep.uiScale)
+                                implicitHeight: implicitWidth
+                                padding: 0
+                                z: 2
+                                opacity: deletePlaylistBtn.hovered || collectionItem.hovered ? 1 : 0.5
+                                QQC2.ToolTip.visible: hovered
+                                QQC2.ToolTip.text: "Удалить плейлист"
+                                onClicked: fullRep.openPlaylistDialog("delete", String(modelData.id), String(modelData.title))
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Dialog: create / rename / delete a playlist
+    QQC2.Popup {
+        id: playlistDialog
+        parent: fullRep
+        property string editMode: "create"
+        property string editKind: ""
+        property string editTitle: ""
+        x: Math.round((fullRep.width - width) / 2)
+        y: Math.round((fullRep.height - height) / 2)
+        width: Math.min(fullRep.width - Math.round(16 * fullRep.uiScale), Math.round(Kirigami.Units.gridUnit * 22 * fullRep.uiScale))
+        height: implicitHeight
+        padding: Math.round(14 * fullRep.uiScale)
+        modal: true
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
+        onOpened: {
+            if (playlistDialog.editMode !== "delete") {
+                nameField.text = playlistDialog.editTitle;
+                nameField.selectAll();
+                nameField.forceActiveFocus();
+            } else {
+                acceptBtn.forceActiveFocus();
+            }
+        }
+        background: Rectangle {
+            radius: fullRep.menuRadius
+            color: fullRep.menuBg
+            border.width: 1
+            border.color: fullRep.menuBorder
+        }
+        contentItem: ColumnLayout {
+            spacing: Math.round(10 * fullRep.uiScale)
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                text: playlistDialog.editMode === "create" ? "Новый плейлист"
+                    : (playlistDialog.editMode === "rename" ? "Переименовать плейлист" : "Удалить плейлист?")
+                color: fullRep.menuText
+                font.weight: Font.DemiBold
+                font.pixelSize: Math.round(Kirigami.Theme.defaultFont.pixelSize * fullRep.uiScale)
+            }
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                visible: playlistDialog.editMode === "delete"
+                wrapMode: Text.WordWrap
+                text: "«" + playlistDialog.editTitle + "» — это действие нельзя отменить."
+                color: fullRep.menuSubText
+                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * fullRep.uiScale)
+            }
+
+            QQC2.TextField {
+                id: nameField
+                Layout.fillWidth: true
+                visible: playlistDialog.editMode !== "delete"
+                placeholderText: "Название плейлиста"
+                color: fullRep.menuText
+                font.pixelSize: Math.round(Kirigami.Theme.defaultFont.pixelSize * fullRep.uiScale)
+                selectByMouse: true
+                onAccepted: acceptBtn.clicked()
+                background: Rectangle {
+                    radius: Math.round(8 * fullRep.uiScale)
+                    color: Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.06)
+                    border.width: 1
+                    border.color: fullRep.menuBorder
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Math.round(8 * fullRep.uiScale)
+                Item { Layout.fillWidth: true }
+                QQC2.Button {
+                    flat: true
+                    text: "Отмена"
+                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * fullRep.uiScale)
+                    onClicked: playlistDialog.close()
+                }
+                QQC2.Button {
+                    id: acceptBtn
+                    text: playlistDialog.editMode === "create" ? "Создать"
+                        : (playlistDialog.editMode === "rename" ? "Сохранить" : "Удалить")
+                    enabled: playlistDialog.editMode === "delete" || nameField.text.trim().length > 0
+                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * fullRep.uiScale)
+                    onClicked: {
+                        if (playlistDialog.editMode === "create") {
+                            fullRep.rootItem.sendAction("playlist_create", fullRep.playlistArg(nameField.text));
+                        } else if (playlistDialog.editMode === "rename") {
+                            fullRep.rootItem.sendAction("playlist_rename", fullRep.playlistArg(playlistDialog.editKind + "::" + nameField.text.trim()));
+                            fullRep.rootItem.collectionTitle = nameField.text.trim();
+                        } else {
+                            if (fullRep.activeStationId === "collection:" + playlistDialog.editKind) {
+                                fullRep.activeStationId = "user:onyourwave";
+                                fullRep.activeWaveTitle = "Моя волна";
+                            }
+                            fullRep.rootItem.sendAction("playlist_delete", fullRep.playlistArg(playlistDialog.editKind));
+                        }
+                        playlistDialog.close();
                     }
                 }
             }
@@ -1192,38 +1819,66 @@ Item {
         visible: fullRep.rootItem.collectionDrawerOpen
         parent: fullRep
         x: Math.round((fullRep.width - width) / 2)
-        y: -height - Math.round(8 * fullRep.uiScale)
+        y: -height - Math.round(10 * fullRep.uiScale)
         width: Math.min(fullRep.width, Math.round(Kirigami.Units.gridUnit * 24 * fullRep.uiScale))
-        height: Math.round(Kirigami.Units.gridUnit * 16 * fullRep.uiScale)
-        padding: Math.round(12 * fullRep.uiScale)
+        height: Math.round(Kirigami.Units.gridUnit * 16.5 * fullRep.uiScale)
+        padding: Math.round(14 * fullRep.uiScale)
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
         onClosed: fullRep.rootItem.collectionDrawerOpen = false
+        enter: Transition {
+            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 120 }
+            NumberAnimation { property: "scale"; from: 0.97; to: 1; duration: 140; easing.type: Easing.OutCubic }
+        }
+        exit: Transition {
+            NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 90 }
+        }
 
         background: Rectangle {
-            radius: Math.round(18 * fullRep.uiScale)
-            color: "#f41b1c22"
+            radius: fullRep.menuRadius
+            color: fullRep.menuBg
             border.width: 1
-            border.color: "#2effffff"
+            border.color: fullRep.menuBorder
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: 1
+                radius: Math.max(0, parent.radius - 1)
+                color: "transparent"
+                border.width: 1
+                border.color: Qt.rgba(1, 1, 1, 0.06)
+            }
         }
 
         contentItem: ColumnLayout {
-            spacing: Math.round(8 * fullRep.uiScale)
+            spacing: Math.round(10 * fullRep.uiScale)
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: Math.round(8 * fullRep.uiScale)
+                spacing: Math.round(10 * fullRep.uiScale)
 
-                QQC2.Label {
+                ColumnLayout {
                     Layout.fillWidth: true
-                    text: fullRep.drawerTitle
-                    color: "#ffffff"
-                    font.weight: Font.Bold
-                    font.pixelSize: Math.round(Kirigami.Theme.defaultFont.pixelSize * 1.1 * fullRep.uiScale)
-                    elide: Text.ElideRight
+                    spacing: 2
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        text: fullRep.drawerTitle
+                        color: fullRep.menuText
+                        font.weight: Font.DemiBold
+                        font.pixelSize: Math.round(Kirigami.Theme.defaultFont.pixelSize * 1.08 * fullRep.uiScale)
+                        elide: Text.ElideRight
+                    }
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        visible: fullRep.rootItem.collectionTracks.length > 0
+                        text: fullRep.rootItem.collectionTracks.length + " треков"
+                        color: fullRep.menuSubText
+                        font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.86 * fullRep.uiScale))
+                        elide: Text.ElideRight
+                    }
                 }
 
                 QQC2.Button {
-                    text: "▶ Все"
+                    text: "Слушать"
+                    icon.name: "media-playback-start"
                     visible: fullRep.rootItem.collectionTracks.length > 0
                     font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * fullRep.uiScale)
                     onClicked: {
@@ -1233,10 +1888,25 @@ Item {
                 }
 
                 QQC2.ToolButton {
-                    text: "✕"
-                    font.pixelSize: Math.round(Kirigami.Theme.defaultFont.pixelSize * fullRep.uiScale)
+                    icon.name: "list-add"
+                    visible: fullRep.managingUserPlaylist && fullRep.rootItem.hasToken
+                    QQC2.ToolTip.visible: hovered
+                    QQC2.ToolTip.text: "Добавить текущий трек"
+                    onClicked: fullRep.rootItem.sendAction("playlist_add_track", fullRep.playlistArg(fullRep.activeStationId.replace("collection:", "")))
+                }
+
+                QQC2.ToolButton {
+                    icon.name: "window-close"
+                    QQC2.ToolTip.visible: hovered
+                    QQC2.ToolTip.text: "Закрыть"
                     onClicked: fullRep.rootItem.collectionDrawerOpen = false
                 }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: fullRep.menuSeparator
             }
 
             QQC2.ScrollView {
@@ -1258,34 +1928,37 @@ Item {
                         visible: fullRep.rootItem.collectionTracks.length === 0
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.WordWrap
-                        color: "#aeaeb2"
+                        color: fullRep.menuSubText
                         font.pixelSize: Math.round(Kirigami.Theme.defaultFont.pixelSize * fullRep.uiScale)
                         text: fullRep.rootItem.hasToken
                             ? "Список пуст"
                             : "Для загрузки «Мне нравится» и плейлистов укажите OAuth-токен в настройках (⚙)"
                     }
 
-                    delegate: Rectangle {
+                    delegate: QQC2.ItemDelegate {
+                        id: trackItem
                         required property var modelData
                         required property int index
 
                         width: ListView.view.width
-                        height: Math.round(Kirigami.Units.gridUnit * 2.4 * fullRep.uiScale)
-                        radius: Math.round(10 * fullRep.uiScale)
-                        color: trMouse.containsMouse ? "#24ffffff" : "#12ffffff"
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: Math.round(8 * fullRep.uiScale)
-                            anchors.rightMargin: Math.round(8 * fullRep.uiScale)
-                            spacing: Math.round(8 * fullRep.uiScale)
+                        height: Math.round(Kirigami.Units.gridUnit * 2.5 * fullRep.uiScale)
+                        onClicked: {
+                            fullRep.rootItem.collectionDrawerOpen = false;
+                            fullRep.rootItem.sendAction("collection_play_at", index);
+                        }
+                        background: Rectangle {
+                            radius: Math.round(10 * fullRep.uiScale)
+                            color: parent.down ? fullRep.menuActive : (parent.hovered || parent.highlighted ? fullRep.menuHover : "transparent")
+                        }
+                        contentItem: RowLayout {
+                            spacing: Math.round(10 * fullRep.uiScale)
 
                             Rectangle {
-                                readonly property real sz: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
+                                readonly property real sz: Math.round(Kirigami.Units.gridUnit * 1.8 * fullRep.uiScale)
                                 Layout.preferredWidth: sz
                                 Layout.preferredHeight: sz
-                                radius: Math.round(6 * fullRep.uiScale)
-                                color: "#22ffffff"
+                                radius: Math.round(8 * fullRep.uiScale)
+                                color: Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.08)
                                 clip: true
 
                                 Image {
@@ -1298,13 +1971,13 @@ Item {
 
                             ColumnLayout {
                                 Layout.fillWidth: true
-                                spacing: 0
+                                spacing: 1
 
                                 QQC2.Label {
                                     Layout.fillWidth: true
                                     text: modelData.title || "Без названия"
-                                    color: "#ffffff"
-                                    font.weight: Font.DemiBold
+                                    color: fullRep.menuText
+                                    font.weight: Font.Medium
                                     font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.96 * fullRep.uiScale)
                                     elide: Text.ElideRight
                                 }
@@ -1312,27 +1985,30 @@ Item {
                                 QQC2.Label {
                                     Layout.fillWidth: true
                                     text: modelData.artist || ""
-                                    color: "#aeaeb2"
-                                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.85 * fullRep.uiScale)
+                                    color: fullRep.menuSubText
+                                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.84 * fullRep.uiScale)
                                     elide: Text.ElideRight
                                 }
                             }
 
                             QQC2.Label {
                                 text: fullRep.rootItem.formatTime((modelData.durationMs || 0) * 1000)
-                                color: "#8e8e93"
-                                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.85 * fullRep.uiScale)
+                                color: fullRep.menuSubText
+                                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.82 * fullRep.uiScale)
                             }
-                        }
 
-                        MouseArea {
-                            id: trMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                fullRep.rootItem.collectionDrawerOpen = false;
-                                fullRep.rootItem.sendAction("collection_play_at", index);
+                            QQC2.ToolButton {
+                                id: removeTrackBtn
+                                visible: fullRep.managingUserPlaylist && fullRep.rootItem.hasToken
+                                icon.name: "edit-delete"
+                                implicitWidth: Math.round(Kirigami.Units.gridUnit * 1.3 * fullRep.uiScale)
+                                implicitHeight: implicitWidth
+                                padding: 0
+                                z: 2
+                                opacity: removeTrackBtn.hovered || trackItem.hovered ? 1 : 0.5
+                                QQC2.ToolTip.visible: hovered
+                                QQC2.ToolTip.text: "Удалить трек из плейлиста"
+                                onClicked: fullRep.rootItem.sendAction("playlist_remove_track", index)
                             }
                         }
                     }

@@ -22,6 +22,8 @@ KCM.SimpleKCM {
     property alias cfg_autoScale: autoScaleCheck.checked
     property alias cfg_manualScale: manualScaleSpin.value
     property alias cfg_accentColor: accentField.text
+    property alias cfg_wheelApplyDelayMs: wheelDelaySpin.value
+    property alias cfg_sleepTimeoutMin: sleepTimeoutSpin.value
 
     property int clipWatchTicks: 0
     property string authStatusText: ""
@@ -271,6 +273,54 @@ KCM.SimpleKCM {
             QQC2.TextField {
                 id: accentField
                 implicitWidth: Kirigami.Units.gridUnit * 7
+            }
+        }
+
+        RowLayout {
+            Kirigami.FormData.label: "Задержка колёсика:"
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.SpinBox {
+                id: wheelDelaySpin
+                from: 300
+                to: 5000
+                stepSize: 100
+                value: 1500
+                textFromValue: function(v) { return (v / 1000).toFixed(1) + " с"; }
+                valueFromText: function(t) {
+                    var n = parseFloat(String(t).replace(",", ".").replace(/[^0-9.]/g, ""));
+                    return isNaN(n) ? 1500 : Math.round(n * 1000);
+                }
+            }
+
+            QQC2.Label {
+                text: "применить выбор после паузы"
+                color: Kirigami.Theme.disabledTextColor
+                font: Kirigami.Theme.smallFont
+            }
+        }
+
+        RowLayout {
+            Kirigami.FormData.label: "Таймер сна:"
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.SpinBox {
+                id: sleepTimeoutSpin
+                from: 1
+                to: 240
+                stepSize: 5
+                value: 40
+                textFromValue: function(v) { return v + " мин"; }
+                valueFromText: function(t) {
+                    var n = parseInt(String(t).replace(/[^0-9]/g, ""), 10);
+                    return isNaN(n) ? 40 : n;
+                }
+            }
+
+            QQC2.Label {
+                text: "пауза при неактивности виджета"
+                color: Kirigami.Theme.disabledTextColor
+                font: Kirigami.Theme.smallFont
             }
         }
     }
