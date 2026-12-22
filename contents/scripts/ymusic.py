@@ -228,6 +228,174 @@ def other_sock() -> str:
     return MPV_SOCKS[1] if ACTIVE_SOCK == MPV_SOCKS[0] else MPV_SOCKS[0]
 
 
+def _parse_pactl_sinks(raw: str) -> dict[str, dict]:
+    """Разбирает `pactl list sinks`: имена, активный порт и доступность портов."""
+    sinks: dict[str, dict] = {}
+    cur: dict | None = None
+    in_ports = False
+    for line in raw.splitlines():
+        if line.startswith("Sink #"):
+            cur = {"name": "", "state": "", "active_port": "", "ports": {}}
+            in_ports = False
+            continue
+        if cur is None:
+            continue
+        if line.startswith("\tName: "):
+            cur["name"] = line.split(": ", 1)[1].strip()
+            sinks[cur["name"]] = cur
+        elif line.startswith("\tState: "):
+            cur["state"] = line.split(": ", 1)[1].strip()
+        elif line.startswith("\tPorts:"):
+            in_ports = True
+        elif line.startswith("\tActive Port: "):
+            cur["active_port"] = line.split(": ", 1)[1].strip()
+            in_ports = False
+        elif in_ports and line.startswith("\t\t"):
+            text = line.strip()
+            if ":" in text:
+                pname = text.split(":", 1)[0].strip()
+                if ", not available)" in text:
+                    avail = "not available"
+                elif ", available)" in text:
+                    avail = "available"
+                else:
+                    avail = "unknown"
+                cur["ports"][pname] = avail
+        elif in_ports and line.startswith("\t") and not line.startswith("\t\t"):
+            in_ports = False
+    return sinks
+
+
+def _audio_output_state() -> tuple[dict | None, dict[str, dict]] | None:
+    """Возвращает (текущее активное устройство вывода, все sink'и) или None, если pactl недоступен."""
+    rc, raw = run_cmd(["pactl", "list", "sinks"], timeout=1.5)
+    if rc != 0:
+        return None
+    sinks = _parse_pactl_sinks(raw)
+    rc_d, default_raw = run_cmd(["pactl", "get-default-sink"], timeout=1.0)
+    default_name = default_raw.strip() if rc_d == 0 else ""
+    cur = sinks.get(default_name)
+    if cur is None:
+        for s in sinks.values():
+            if s.get("state") == "RUNNING":
+                cur = s
+                break
+        if cur is None and sinks:
+            cur = next(iter(sinks.values()))
+    if cur is None:
+        return None, sinks
+    port = str(cur.get("active_port", "") or "")
+    return {
+        "sink": str(cur.get("name", "") or ""),
+        "port": port,
+        "port_available": str((cur.get("ports") or {}).get(port, "unknown")),
+    }, sinks
+
+
+def _audio_device_present(device: dict | None, sinks: dict[str, dict]) -> bool:
+    if not device:
+        return False
+    sink_name = str(device.get("sink", "") or "")
+    sink = sinks.get(sink_name)
+    if not sink:
+        return False
+    port = str(device.get("port", "") or "")
+    if port:
+        avail = str((sink.get("ports") or {}).get(port, "unknown"))
+        if avail == "not available":
+            return False
+    return True
+
+
+def remember_audio_output(state: dict) -> None:
+    """Запоминает текущее активное устройство вывода при старте/возобновлении воспроизведения."""
+    state.pop("audioLost", None)
+    info = _audio_output_state()
+    if info is None:
+        return
+    current, _sinks = info
+    if current and current.get("sink"):
+        state["audioOutput"] = {"sink": current.get("sink", ""), "port": current.get("port", "")}
+    else:
+        state.pop("audioOutput", None)
+
+
+def monitor_audio_output(state: dict) -> None:
+    """Ставит воспроизведение на паузу при пропаже активного устройства и возобновляет при его возвращении."""
+    info = _audio_output_state()
+    if info is None:
+        return
+    current, sinks = info
+
+    lost = state.get("audioLost") if isinstance(state.get("audioLost"), dict) else None
+    if lost is not None:
+        lost_sink = str(lost.get("sink", "") or "")
+        lost_port = str(lost.get("port", "") or "")
+        known = {str(x) for x in (lost.get("knownSinks") or [])}
+        returned = False
+        if lost_sink and lost_sink in sinks:
+            if not lost_port:
+                returned = True
+            else:
+                avail = str((sinks[lost_sink].get("ports") or {}).get(lost_port, "unknown"))
+                returned = avail != "not available"
+        new_default = bool(current and current.get("sink") and current.get("sink") not in known)
+        if not returned and not new_default:
+            return
+        if returned and lost_sink and (not current or current.get("sink") != lost_sink):
+            # Вернувшееся устройство ещё не стало устройством по умолчанию —
+            # переключаем вывод на него, чтобы музыка продолжилась в наушниках.
+            run_cmd(["pactl", "set-default-sink", lost_sink], timeout=1.0)
+            refreshed = _audio_output_state()
+            if refreshed is not None:
+                current, sinks = refreshed
+        state.pop("audioLost", None)
+        if state.get("wantPlay") and not state.get("stopped"):
+            mpv_ipc(["set_property", "pause", False])
+            mpv_ipc(["set_property", "pause", False], sock=other_sock())
+        if current and current.get("sink"):
+            state["audioOutput"] = {"sink": current.get("sink", ""), "port": current.get("port", "")}
+        elif returned and lost_sink:
+            state["audioOutput"] = {"sink": lost_sink, "port": lost_port}
+        else:
+            state.pop("audioOutput", None)
+        save_state(state)
+        diag("audio_output_restored",
+             sink=(current or {}).get("sink", lost_sink),
+             port=(current or {}).get("port", lost_port))
+        return
+
+    active_session = bool(state.get("wantPlay") and not state.get("stopped") and state.get("currentTrack"))
+    if not active_session:
+        if current and current.get("sink"):
+            rec = {"sink": current.get("sink", ""), "port": current.get("port", "")}
+            if state.get("audioOutput") != rec:
+                state["audioOutput"] = rec
+                save_state(state)
+        return
+
+    prev = state.get("audioOutput") if isinstance(state.get("audioOutput"), dict) else None
+    if prev and not _audio_device_present(prev, sinks):
+        # Активное устройство исчезло (например, отключили наушники) — пауза до возвращения.
+        mpv_ipc(["set_property", "pause", True])
+        mpv_ipc(["set_property", "pause", True], sock=other_sock())
+        state["audioLost"] = {
+            "sink": str(prev.get("sink", "") or ""),
+            "port": str(prev.get("port", "") or ""),
+            "knownSinks": sorted(sinks.keys()),
+            "ts": time.time(),
+        }
+        save_state(state)
+        diag("audio_output_lost", sink=prev.get("sink", ""), port=prev.get("port", ""))
+        return
+
+    if current and current.get("sink"):
+        rec = {"sink": current.get("sink", ""), "port": current.get("port", "")}
+        if prev != rec:
+            state["audioOutput"] = rec
+            save_state(state)
+
+
 def run_crossfade_worker(old_sock: str, new_sock: str, target_vol: int) -> None:
     # Wait up to 3.5s for new stream to start playing so there is zero silence gap
     for _ in range(44):
@@ -702,6 +870,7 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
     state["wantPlay"] = True
     state["stopped"] = False
     state["currentTrack"] = track
+    remember_audio_output(state)
 
     if not is_collection and rotor_station and track.get("batchId"):
         send_rotor_feedback(
@@ -875,7 +1044,10 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
                 in_fade_guard = (now - float(state.get("crossfadeGuardTs", 0) or 0)) < 5.0
                 in_advance_cooldown = (now - float(state.get("advanceFailTs", 0) or 0)) < ADVANCE_RETRY_COOLDOWN
                 near_end = (dur_sec > 10.0) and (pos_sec > 0.0) and ((float(dur_sec) - float(pos_sec)) <= 3.2)
-                if not seeking and not in_seek_guard and not in_fade_guard and not in_advance_cooldown and state.get("wantPlay") and not state.get("stopped") and (idle is True or eof is True or near_end) and state.get("queue"):
+                monitor_audio_output(state)
+                paused = mpv_prop("pause", True)
+                idle = mpv_prop("idle-active", True)
+                if not seeking and not in_seek_guard and not in_fade_guard and not in_advance_cooldown and state.get("wantPlay") and not state.get("stopped") and not state.get("audioLost") and (idle is True or eof is True or near_end) and state.get("queue"):
                     old_idx = state.get("index")
                     err = advance_track(token, state)
                     diag("auto_advance", old_index=old_idx, new_index=state.get("index"),
@@ -1196,6 +1368,7 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         mpv_ipc(["set_property", "pause", False])
         state["wantPlay"] = True
         state["stopped"] = False
+        remember_audio_output(state)
         save_state(state)
         return ""
 
@@ -1213,6 +1386,10 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         mpv_ipc(["set_property", "pause", not paused])
         mpv_ipc(["stop"], sock=other_sock())
         state["wantPlay"] = bool(paused)
+        if paused:
+            remember_audio_output(state)
+        else:
+            state.pop("audioLost", None)
         save_state(state)
         return ""
 
@@ -1221,6 +1398,8 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         mpv_ipc(["stop"], sock=other_sock())
         state["wantPlay"] = False
         state["stopped"] = True
+        state.pop("audioLost", None)
+        state.pop("audioOutput", None)
         save_state(state)
         return ""
 
