@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
+import QtQuick.Window
 
 import org.kde.plasma.plasmoid
 import org.kde.kirigami as Kirigami
@@ -35,6 +36,56 @@ Item {
 
     function noteInteraction() {
         sleepInactivityTimer.restart();
+    }
+
+    // Меню должны оставаться на экране независимо от положения плазмоида
+    // (в том числе на правом/верхнем крае и на дополнительном мониторе).
+    readonly property real popupMargin: Math.round(8 * fullRep.uiScale)
+
+    function popupScreenGeometry(item, lx, ly) {
+        var p = item.mapToGlobal(Qt.point(lx, ly));
+        var screens = Qt.application.screens || [];
+        for (var i = 0; i < screens.length; ++i) {
+            var g = screens[i].geometry;
+            if (p.x >= g.x && p.y >= g.y && p.x <= g.x + g.width && p.y <= g.y + g.height)
+                return screens[i].desktopAvailableGeometry;
+        }
+        // Точка может быть под панелью — берём ближайший экран по центру.
+        var best = null;
+        var bestDist = Infinity;
+        for (var j = 0; j < screens.length; ++j) {
+            var sg = screens[j].geometry;
+            var dx = p.x - (sg.x + sg.width / 2);
+            var dy = p.y - (sg.y + sg.height / 2);
+            var dist = dx * dx + dy * dy;
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = screens[j];
+            }
+        }
+        return best ? best.desktopAvailableGeometry : Screen.desktopAvailableGeometry;
+    }
+
+    function popupMaxWidth(item, desired) {
+        var g = fullRep.popupScreenGeometry(item, 0, 0);
+        return Math.max(Math.round(Kirigami.Units.gridUnit * 8 * fullRep.uiScale),
+                        Math.min(desired, g.width - 2 * fullRep.popupMargin));
+    }
+
+    // Возвращает локальную для item позицию, при которой меню целиком
+    // помещается в доступную область экран(а/ов).
+    function popupClampedLocal(item, lx, ly, w, h) {
+        var g = fullRep.popupScreenGeometry(item, lx, ly);
+        var p = item.mapToGlobal(Qt.point(lx, ly));
+        var minX = g.x + fullRep.popupMargin;
+        var minY = g.y + fullRep.popupMargin;
+        var maxX = g.x + g.width - w - fullRep.popupMargin;
+        var maxY = g.y + g.height - h - fullRep.popupMargin;
+        if (maxX < minX) maxX = minX;
+        if (maxY < minY) maxY = minY;
+        var cx = Math.max(minX, Math.min(p.x, maxX));
+        var cy = Math.max(minY, Math.min(p.y, maxY));
+        return item.mapFromGlobal(Qt.point(cx, cy));
     }
 
     property real pendingVolume: -1
@@ -1017,9 +1068,12 @@ Item {
                     QQC2.Popup {
                         id: volPopup
                         parent: volBtn
-                        x: Math.round((volBtn.width - width) / 2)
-                        y: -height - Math.round(10 * fullRep.uiScale)
-                        width: Math.round(44 * fullRep.uiScale)
+                        property real desiredX: Math.round((volBtn.width - width) / 2)
+                        property real desiredY: -height - Math.round(10 * fullRep.uiScale)
+                        property point fittedPos: fullRep.popupClampedLocal(volBtn, desiredX, desiredY, width, height)
+                        x: fittedPos.x
+                        y: fittedPos.y
+                        width: fullRep.popupMaxWidth(volBtn, Math.round(44 * fullRep.uiScale))
                         height: Math.round(142 * fullRep.uiScale)
                         padding: Math.round(8 * fullRep.uiScale)
                         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutsideParent
@@ -1217,9 +1271,12 @@ Item {
                 QQC2.Popup {
                     id: modePopup
                     parent: modeBtn
-                    x: Math.round((modeBtn.width - width) / 2)
-                    y: modeBtn.height + Math.round(6 * fullRep.uiScale)
-                    width: Math.round(Kirigami.Units.gridUnit * 8.5 * fullRep.uiScale)
+                    property real desiredX: Math.round((modeBtn.width - width) / 2)
+                    property real desiredY: modeBtn.height + Math.round(6 * fullRep.uiScale)
+                    property point fittedPos: fullRep.popupClampedLocal(modeBtn, desiredX, desiredY, width, height)
+                    x: fittedPos.x
+                    y: fittedPos.y
+                    width: fullRep.popupMaxWidth(modeBtn, Math.round(Kirigami.Units.gridUnit * 8.5 * fullRep.uiScale))
                     height: implicitHeight
                     padding: Math.round(8 * fullRep.uiScale)
                     closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
@@ -1392,9 +1449,12 @@ Item {
     QQC2.Popup {
         id: wavePopup
         parent: chipRow
-        x: Math.max(0, Math.min(chipRow.width - width, Math.round(fullRep.wavePopupAnchorX + (fullRep.wavePopupAnchorW - width) / 2)))
-        y: -height - Math.round(10 * fullRep.uiScale)
-        width: Math.round(Kirigami.Units.gridUnit * 15.5 * fullRep.uiScale)
+        property real desiredX: Math.round(fullRep.wavePopupAnchorX + (fullRep.wavePopupAnchorW - width) / 2)
+        property real desiredY: -height - Math.round(10 * fullRep.uiScale)
+        property point fittedPos: fullRep.popupClampedLocal(chipRow, desiredX, desiredY, width, height)
+        x: fittedPos.x
+        y: fittedPos.y
+        width: fullRep.popupMaxWidth(chipRow, Math.round(Kirigami.Units.gridUnit * 15.5 * fullRep.uiScale))
         height: Math.min(Math.round(Kirigami.Units.gridUnit * 13 * fullRep.uiScale), Math.round(implicitContentHeight + topPadding + bottomPadding))
         padding: Math.round(10 * fullRep.uiScale)
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
@@ -1713,9 +1773,14 @@ Item {
         property string editMode: "create"
         property string editKind: ""
         property string editTitle: ""
-        x: Math.round((fullRep.width - width) / 2)
-        y: Math.round((fullRep.height - height) / 2)
-        width: Math.min(fullRep.width - Math.round(16 * fullRep.uiScale), Math.round(Kirigami.Units.gridUnit * 22 * fullRep.uiScale))
+        property real desiredX: Math.round((fullRep.width - width) / 2)
+        property real desiredY: Math.round((fullRep.height - height) / 2)
+        property point fittedPos: fullRep.popupClampedLocal(fullRep, desiredX, desiredY, width, height)
+        x: fittedPos.x
+        y: fittedPos.y
+        width: fullRep.popupMaxWidth(fullRep, Math.min(Math.round(Kirigami.Units.gridUnit * 22 * fullRep.uiScale),
+                                                       Math.max(Math.round(fullRep.width - Math.round(16 * fullRep.uiScale)),
+                                                                Math.round(Kirigami.Units.gridUnit * 18 * fullRep.uiScale))))
         height: implicitHeight
         padding: Math.round(14 * fullRep.uiScale)
         modal: true
@@ -1814,9 +1879,14 @@ Item {
         id: collectionPopup
         visible: fullRep.rootItem.collectionDrawerOpen
         parent: fullRep
-        x: Math.round((fullRep.width - width) / 2)
-        y: -height - Math.round(10 * fullRep.uiScale)
-        width: Math.min(fullRep.width, Math.round(Kirigami.Units.gridUnit * 24 * fullRep.uiScale))
+        property real desiredX: Math.round((fullRep.width - width) / 2)
+        property real desiredY: -height - Math.round(10 * fullRep.uiScale)
+        property point fittedPos: fullRep.popupClampedLocal(fullRep, desiredX, desiredY, width, height)
+        x: fittedPos.x
+        y: fittedPos.y
+        width: fullRep.popupMaxWidth(fullRep, Math.min(Math.round(Kirigami.Units.gridUnit * 24 * fullRep.uiScale),
+                                                       Math.max(Math.round(fullRep.width),
+                                                                Math.round(Kirigami.Units.gridUnit * 20 * fullRep.uiScale))))
         height: Math.round(Kirigami.Units.gridUnit * 16.5 * fullRep.uiScale)
         padding: Math.round(14 * fullRep.uiScale)
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
