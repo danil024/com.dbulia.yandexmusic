@@ -38,12 +38,148 @@ Item {
         sleepInactivityTimer.restart();
     }
 
-    // Ширина поповеров не зависит от масштаба виджета (чтобы не схлопывались
-    // на узком плазмоиде), а шрифты и вертикальный ритм — от uiScale, как
-    // у остальных элементов. Позиционируются рядом с якорем, при нехватке
-    // места переворачиваются и остаются в доступной области экрана.
+    // Ширина поповеров подбирается по самой широкой строке меню (с отступами),
+    // но не выходит за пределы экрана. Шрифты и вертикальный ритм — от uiScale,
+    // как у остальных элементов плазмоида.
     readonly property real popupScale: Math.max(1.0, fullRep.uiScale)
     readonly property real popupMargin: Math.round(10 * fullRep.popupScale)
+
+    readonly property real menuFontPx: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+    readonly property real menuSmallFontPx: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.84 * fullRep.uiScale)
+    readonly property real menuTitleFontPx: Math.round(Kirigami.Theme.defaultFont.pixelSize * 1.05 * fullRep.uiScale)
+    readonly property real menuRowPad: Math.round(7 * fullRep.uiScale)
+    readonly property real menuGap: Math.round(7 * fullRep.uiScale)
+    readonly property real menuDotW: Math.round(9 * fullRep.uiScale)
+    readonly property real menuIconW: Math.round(Kirigami.Units.gridUnit * 0.9 * fullRep.uiScale)
+    readonly property real menuCheckW: Math.round(Kirigami.Units.gridUnit * 0.8 * fullRep.uiScale)
+    readonly property real menuToolW: Math.round(Kirigami.Units.gridUnit * 1.5 * fullRep.uiScale)
+    readonly property real menuCoverW: Math.round(Kirigami.Units.gridUnit * 2 * fullRep.uiScale)
+
+    FontMetrics {
+        id: menuMetrics
+        font.family: Kirigami.Theme.smallFont.family
+        font.pixelSize: fullRep.menuFontPx
+    }
+    FontMetrics {
+        id: menuSmallMetrics
+        font.family: Kirigami.Theme.smallFont.family
+        font.pixelSize: fullRep.menuSmallFontPx
+    }
+    FontMetrics {
+        id: menuTitleMetrics
+        font.family: Kirigami.Theme.defaultFont.family
+        font.pixelSize: fullRep.menuTitleFontPx
+    }
+
+    function menuTextWidth(text, metrics) {
+        var m = metrics || menuMetrics;
+        var s = (text === undefined || text === null) ? "" : String(text);
+        return Math.ceil(m.advanceWidth(s)) + Math.ceil(4 * fullRep.uiScale);
+    }
+
+    function modeMenuWidth() {
+        var labels = ["Поочерёдно", "По кругу", "Вперемешку"];
+        var best = 0;
+        for (var i = 0; i < labels.length; ++i)
+            best = Math.max(best, fullRep.menuTextWidth(labels[i]));
+        var pad = Math.round(7 * fullRep.uiScale);
+        return best + fullRep.menuGap + fullRep.menuCheckW + 2 * fullRep.menuRowPad + 2 * pad;
+    }
+
+    function waveMenuWidth() {
+        var pad = Math.round(10 * fullRep.uiScale);
+        var gap = fullRep.menuGap;
+        var rowPad = fullRep.menuRowPad;
+        var title = fullRep.waveMenuTab === 0 ? "Волны" : (fullRep.waveMenuTab === 1 ? "Настроение" : "Коллекция");
+        var headerW = fullRep.menuTextWidth(title);
+        if (fullRep.waveMenuTab === 2 && fullRep.rootItem.hasToken)
+            headerW += Math.round(6 * fullRep.uiScale) + Math.round(Kirigami.Units.gridUnit * 1.6 * fullRep.uiScale);
+        var best = headerW;
+        if (fullRep.waveMenuTab === 0) {
+            var waves = fullRep.baseWaves || [];
+            for (var i = 0; i < waves.length; ++i) {
+                best = Math.max(best, fullRep.menuDotW + gap + fullRep.menuTextWidth(waves[i].title) + gap + fullRep.menuCheckW);
+            }
+            var artists = fullRep.rootItem.recentArtists || [];
+            for (var j = 0; j < artists.length; ++j) {
+                if (!artists[j].name) continue;
+                var artistLabel = artists[j].name + " · В стиле артиста";
+                best = Math.max(best, fullRep.menuDotW + gap + fullRep.menuTextWidth(artistLabel) + gap + fullRep.menuCheckW);
+            }
+        } else if (fullRep.waveMenuTab === 1) {
+            var moods = fullRep.rootItem.moods || [];
+            for (var m = 0; m < moods.length; ++m)
+                best = Math.max(best, fullRep.menuDotW + gap + fullRep.menuTextWidth(moods[m].label) + gap + fullRep.menuCheckW);
+        } else {
+            var cols = fullRep.rootItem.collections || [{ id: "likes", title: "Мне нравится", count: 0 }];
+            var colGap = Math.round(6 * fullRep.uiScale);
+            for (var c = 0; c < cols.length; ++c) {
+                var col = cols[c];
+                var label = col.count > 0 ? (col.title + " (" + col.count + ")") : col.title;
+                var rowW = fullRep.menuIconW + colGap + fullRep.menuTextWidth(label) + colGap + fullRep.menuCheckW;
+                if (col.id !== "likes" && fullRep.rootItem.hasToken)
+                    rowW += 2 * (colGap + fullRep.menuToolW);
+                best = Math.max(best, rowW);
+            }
+        }
+        return best + 2 * rowPad + 2 * pad;
+    }
+
+    function playlistDialogWidth() {
+        var pad = Math.round(12 * fullRep.uiScale);
+        var title = playlistDialog.editMode === "create" ? "Новый плейлист"
+            : (playlistDialog.editMode === "rename" ? "Переименовать плейлист" : "Удалить плейлист?");
+        var accept = playlistDialog.editMode === "create" ? "Создать"
+            : (playlistDialog.editMode === "rename" ? "Сохранить" : "Удалить");
+        var best = fullRep.menuTextWidth(title);
+        if (playlistDialog.editMode === "delete") {
+            var msg = "«" + playlistDialog.editTitle + "» — это действие нельзя отменить.";
+            var msgW = fullRep.menuTextWidth(msg);
+            var wrapMax = Math.round(Kirigami.Units.gridUnit * 18 * fullRep.uiScale);
+            best = Math.max(best, Math.min(msgW, wrapMax));
+        } else {
+            best = Math.max(best, fullRep.menuTextWidth("Название плейлиста") + Math.round(24 * fullRep.uiScale));
+        }
+        var buttonsW = fullRep.menuTextWidth("Отмена") + fullRep.menuTextWidth(accept)
+            + Math.round(Kirigami.Units.gridUnit * 3.2 * fullRep.uiScale)
+            + Math.round(6 * fullRep.uiScale);
+        best = Math.max(best, buttonsW);
+        return best + 2 * pad;
+    }
+
+    function collectionMenuWidth() {
+        var pad = Math.round(12 * fullRep.uiScale);
+        var gap = fullRep.menuGap;
+        var tracks = fullRep.rootItem.collectionTracks || [];
+        var titleW = Math.max(fullRep.menuTextWidth(fullRep.drawerTitle, menuTitleMetrics),
+                              fullRep.menuTextWidth(tracks.length + " треков", menuSmallMetrics));
+        var headerW = titleW;
+        if (tracks.length > 0)
+            headerW += gap + fullRep.menuTextWidth("Слушать") + Math.round(Kirigami.Units.gridUnit * 2.6 * fullRep.uiScale);
+        if (fullRep.managingUserPlaylist && fullRep.rootItem.hasToken)
+            headerW += gap + Math.round(Kirigami.Units.gridUnit * 1.8 * fullRep.uiScale);
+        headerW += gap + Math.round(Kirigami.Units.gridUnit * 1.8 * fullRep.uiScale);
+        var best = headerW;
+        var trackPad = Math.round(8 * fullRep.uiScale);
+        for (var i = 0; i < tracks.length; ++i) {
+            var t = tracks[i] || {};
+            var textW = Math.max(fullRep.menuTextWidth(t.title || "Без названия"),
+                                 fullRep.menuTextWidth(t.artist || "", menuSmallMetrics));
+            var rowW = fullRep.menuCoverW + gap + textW + gap
+                + fullRep.menuTextWidth(fullRep.rootItem.formatTime((t.durationMs || 0) * 1000), menuSmallMetrics);
+            if (fullRep.managingUserPlaylist && fullRep.rootItem.hasToken)
+                rowW += gap + Math.round(Kirigami.Units.gridUnit * 1.3 * fullRep.uiScale);
+            rowW += 2 * trackPad;
+            best = Math.max(best, rowW);
+        }
+        if (tracks.length === 0) {
+            var empty = fullRep.rootItem.hasToken
+                ? "Список пуст"
+                : "Для загрузки «Мне нравится» и плейлистов укажите OAuth-токен в настройках (⚙)";
+            best = Math.max(best, Math.min(fullRep.menuTextWidth(empty), Math.round(Kirigami.Units.gridUnit * 18 * fullRep.uiScale)));
+        }
+        return best + 2 * pad;
+    }
 
     function popupScreenGeometry(item, lx, ly) {
         var p = item.mapToGlobal(Qt.point(lx, ly));
@@ -78,9 +214,8 @@ Item {
     function popupFitWidth(item, desired) {
         var g = fullRep.popupScreenGeometry(item, 0, 0);
         var screenLimit = g.width - 2 * fullRep.popupMargin;
-        // Не уже комфортного минимума, но и не шире экрана.
-        var minW = Math.min(Math.round(Kirigami.Units.gridUnit * 22 * fullRep.popupScale), screenLimit);
-        return Math.max(minW, Math.min(desired, screenLimit));
+        // Ширина по содержимому; ограничиваем только экраном.
+        return Math.max(1, Math.min(Math.ceil(desired), screenLimit));
     }
 
     function popupClampLocal(item, lx, ly, w, h) {
@@ -1307,7 +1442,7 @@ Item {
                                                                        width, height)
                     x: fittedPos.x
                     y: fittedPos.y
-                    width: fullRep.popupFitWidth(modeBtn, Math.round(Kirigami.Units.gridUnit * 11 * fullRep.popupScale))
+                    width: fullRep.popupFitWidth(modeBtn, fullRep.modeMenuWidth())
                     height: implicitHeight
                     padding: Math.round(7 * fullRep.uiScale)
                     closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
@@ -1487,7 +1622,7 @@ Item {
                                                            width, height)
         x: fittedPos.x
         y: fittedPos.y
-        width: fullRep.popupFitWidth(chipRow, Math.round(Kirigami.Units.gridUnit * 23 * fullRep.popupScale))
+        width: fullRep.popupFitWidth(chipRow, fullRep.waveMenuWidth())
         height: Math.min(Math.round(Kirigami.Units.gridUnit * 17 * fullRep.uiScale), Math.round(implicitContentHeight + topPadding + bottomPadding))
         padding: Math.round(10 * fullRep.uiScale)
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
@@ -1811,7 +1946,7 @@ Item {
         property point fittedPos: fullRep.popupClampLocal(fullRep, desiredX, desiredY, width, height)
         x: fittedPos.x
         y: fittedPos.y
-        width: fullRep.popupFitWidth(fullRep, Math.round(Kirigami.Units.gridUnit * 24 * fullRep.popupScale))
+        width: fullRep.popupFitWidth(fullRep, fullRep.playlistDialogWidth())
         height: implicitHeight
         padding: Math.round(12 * fullRep.uiScale)
         modal: true
@@ -1917,7 +2052,7 @@ Item {
                                                            width, height)
         x: fittedPos.x
         y: fittedPos.y
-        width: fullRep.popupFitWidth(fullRep, Math.round(Kirigami.Units.gridUnit * 27 * fullRep.popupScale))
+        width: fullRep.popupFitWidth(fullRep, fullRep.collectionMenuWidth())
         height: Math.round(Kirigami.Units.gridUnit * 17 * fullRep.uiScale)
         padding: Math.round(12 * fullRep.uiScale)
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutside
