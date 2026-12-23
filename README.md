@@ -4,10 +4,10 @@
 
 ## Требования
 
-- KDE Plasma 6
+- KDE Plasma 6 (для плазмоида) или Python 3 + PySide6 (для кроссплатформенной standalone-оболочки)
 - Python 3
 - Для автономного воспроизведения (`mpv`-режим): `mpv`
-- Для системного эквалайзера (необязательно): Easy Effects, JamesDSP или PulseEffects
+- Для системного эквалайзера (необязательно): Easy Effects / JamesDSP / PulseEffects (Linux), Equalizer APO / FxSound (Windows), eqMac / SoundSource (macOS)
 - Для OAuth-токена: аккаунт Яндекс Музыки
 
 ## Установка
@@ -35,6 +35,21 @@ cd com.dbulia.yandexmusic
 bash scripts/package.sh
 kpackagetool6 --type Plasma/Applet --install dist/com.dbulia.yandexmusic-1.3.plasmoid
 ```
+
+## Кроссплатформенный виджет (Windows / macOS / Linux)
+
+Ядро и фоновый демон `ymusicd` вынесены на кроссплатформенные примитивы (`contents/scripts/platform_compat.py`); для Windows/macOS/Linux добавлена standalone-оболочка на Qt6/QML (PySide6):
+
+```bash
+pip install -r standalone/requirements.txt
+python3 standalone/main.py
+```
+
+- Требуется `mpv` в `PATH`, рядом с приложением или в `YMUSIC_MPV`.
+- Общий QML оболочки генерируется из `contents/ui/PlayerView.qml`: `python3 standalone/sync_qml.py`.
+- Настройки standalone хранятся в `platform_compat.config_dir()/settings.json` (Linux: `~/.config/com.dbulia.yandexmusic/settings.json`); токен вводится в диалоге настроек.
+- Plasma-плазмоид остаётся отдельной оболочкой и продолжает работать.
+- На Windows/macOS пока не реализованы нативный аудиомониторинг (WASAPI/CoreAudio), медиа-интеграция (SMTC/Now Playing) и бандлинг зависимостей — это следующие этапы.
 
 ## Настройка токена и режимы воспроизведения
 
