@@ -1182,7 +1182,7 @@ Item {
                     padding: 0
                     onClicked: fullRep.toggleEqPopup()
                     QQC2.ToolTip.visible: hovered
-                    QQC2.ToolTip.text: fullRep.rootItem.eqAvailable ? "Эквалайзер" : "Эквалайзер (системный)"
+                    QQC2.ToolTip.text: fullRep.rootItem.eqAvailable ? "Эквалайзер" : (fullRep.rootItem.systemEqAvailable ? "Эквалайзер (системный)" : "Эквалайзер")
                     background: Rectangle {
                         radius: width / 2
                         color: (parent.hovered || eqPopup.opened) ? "#20ffffff" : "transparent"
@@ -1254,10 +1254,21 @@ Item {
                             }
 
                             QQC2.Label {
-                                visible: !fullRep.rootItem.eqAvailable
+                                visible: fullRep.rootItem.eqStatusReady && !fullRep.rootItem.eqAvailable
                                 Layout.fillWidth: true
                                 wrapMode: Text.WordWrap
-                                text: "Встроенные пресеты работают в режиме токена (mpv)."
+                                text: fullRep.rootItem.hasToken
+                                    ? "Встроенные пресеты сейчас недоступны (ожидание ответа плеера)."
+                                    : "Встроенные пресеты работают в режиме токена (mpv). Включите токен в настройках виджета или используйте системный эквалайзер."
+                                color: fullRep.menuSubText
+                                font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.75 * fullRep.uiScale))
+                            }
+
+                            QQC2.Label {
+                                visible: !fullRep.rootItem.eqStatusReady
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                                text: "Загружаю состояние эквалайзера…"
                                 color: fullRep.menuSubText
                                 font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.75 * fullRep.uiScale))
                             }
@@ -1300,7 +1311,9 @@ Item {
                             QQC2.Button {
                                 Layout.fillWidth: true
                                 flat: true
-                                text: fullRep.rootItem.systemEqAvailable ? "Системный эквалайзер (Easy Effects)" : "Системный эквалайзер (не установлен)"
+                                text: fullRep.rootItem.systemEqAvailable
+                                    ? ("Системный эквалайзер (" + fullRep.rootItem.systemEqName + ")")
+                                    : "Системный эквалайзер (не установлен)"
                                 onClicked: fullRep.rootItem.sendAction("open_system_eq")
                                 contentItem: QQC2.Label {
                                     text: parent.text
@@ -1313,6 +1326,15 @@ Item {
                                     radius: Math.round(8 * fullRep.uiScale)
                                     color: parent.hovered ? fullRep.menuHover : "transparent"
                                 }
+                            }
+
+                            QQC2.Label {
+                                visible: !fullRep.rootItem.systemEqAvailable
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                                text: "Совет: установите Easy Effects для системного эквалайзера (PipeWire). Установить можно через менеджер пакетов вашего дистрибутива или как Flatpak (com.github.wwmm.easyeffects). Также поддерживаются JamesDSP и PulseEffects."
+                                color: fullRep.menuSubText
+                                font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.72 * fullRep.uiScale))
                             }
                         }
                     }

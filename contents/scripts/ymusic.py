@@ -32,14 +32,32 @@ YM_API = "https://api.music.yandex.net"
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
 PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 
-# Эквалайзер (superequalizer, 18 полос): значения в dB
+# Эквалайзер: параметрические пресеты (mpv/ffmpeg equalizer, каскад пикингов).
+# Каждая полоса: (частота Гц, добротность Q, усиление в дБ).
+# Заметная, но музыкальная коррекция: ±2…5 дБ, широкие Q, без экстремальных подъёмов.
+EQ_GAIN_MIN = -8.0
+EQ_GAIN_MAX = 8.0
 EQ_PRESETS = {
     "off": {"label": "Выключен", "bands": None},
-    "bass": {"label": "Больше баса", "bands": [5.0, 4.5, 3.5, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
-    "pop": {"label": "Поп", "bands": [-1.0, 1.0, 3.0, 4.0, 3.0, 0.0, -1.0, -1.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0, 0.0, -1.0, -1.0, -1.0]},
-    "rock": {"label": "Рок", "bands": [4.0, 3.0, 2.0, 0.5, -1.0, -1.0, 0.5, 2.0, 3.0, 3.5, 3.5, 3.0, 2.0, 1.0, 0.5, 0.0, 0.0, 0.0]},
-    "voice": {"label": "Голос", "bands": [-2.0, -2.0, -1.5, -1.0, 0.0, 1.5, 3.0, 4.0, 4.0, 3.5, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -2.5, -3.0]},
-    "soft": {"label": "Мягко", "bands": [2.0, 1.5, 1.0, 0.5, 0.0, 0.0, -0.5, -1.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 1.5, 1.0, 0.5, 0.0]},
+    "bass": {"label": "Больше баса", "bands": [
+        (65.0, 0.8, 5.0), (130.0, 0.9, 3.5), (280.0, 1.0, -2.0),
+    ]},
+    "pop": {"label": "Поп", "bands": [
+        (85.0, 0.9, 3.0), (280.0, 1.0, -2.5), (1800.0, 1.0, 1.5),
+        (4500.0, 0.9, 3.0), (10000.0, 0.8, 2.0),
+    ]},
+    "rock": {"label": "Рок", "bands": [
+        (75.0, 0.9, 4.0), (220.0, 1.0, -3.0), (1400.0, 1.0, 2.0),
+        (3500.0, 0.9, 4.0), (8000.0, 0.9, 2.0),
+    ]},
+    "voice": {"label": "Голос", "bands": [
+        (100.0, 0.9, -3.0), (300.0, 1.0, -4.0), (2600.0, 1.0, 4.0),
+        (6000.0, 0.9, 2.0),
+    ]},
+    "soft": {"label": "Мягко", "bands": [
+        (110.0, 0.8, 2.0), (400.0, 1.0, -2.0), (3500.0, 0.9, -4.0),
+        (9000.0, 0.8, -5.0),
+    ]},
 }
 EQ_PRESET_ORDER = ["off", "bass", "pop", "rock", "voice", "soft"]
 EQ_FILTER_LABEL = "@ym_eq"
@@ -249,8 +267,11 @@ def eq_filter_for_preset(preset_id: str) -> str | None:
     bands = preset.get("bands")
     if not bands:
         return None
-    parts = [f"{i + 1}b={float(v):g}" for i, v in enumerate(bands)]
-    return f"{EQ_FILTER_LABEL}:superequalizer=" + ":".join(parts)
+    parts = []
+    for freq, q, gain in bands:
+        g = max(EQ_GAIN_MIN, min(EQ_GAIN_MAX, float(gain)))
+        parts.append(f"equalizer=f={float(freq):g}:t=q:w={float(q):g}:g={g:g}")
+    return f"{EQ_FILTER_LABEL}:" + ",".join(parts)
 
 
 def eq_af_arg(preset_id: str) -> str | None:
@@ -261,12 +282,11 @@ def eq_af_arg(preset_id: str) -> str | None:
 def apply_eq_to_sock(preset_id: str, sock: str | None = None) -> bool:
     target = sock or ACTIVE_SOCK
     filt = eq_filter_for_preset(preset_id)
-    mpv_ipc(["af", "remove", EQ_FILTER_LABEL], sock=target)
-    if not filt:
-        return True
-    res = mpv_ipc(["af", "add", filt], sock=target)
+    # set_property af полностью заменяет цепочку — фильтры не накапливаются при смене пресета.
+    res = mpv_ipc(["set_property", "af", filt or ""], sock=target)
     ok = bool(res and res.get("error") == "success")
     if not ok:
+        mpv_ipc(["set_property", "af", ""], sock=target)
         diag("eq_apply_error", preset=preset_id, sock=os.path.basename(target), err=(res or {}).get("error"))
     return ok
 
@@ -278,11 +298,63 @@ def apply_eq_to_all(state: dict) -> None:
             apply_eq_to_sock(pid, sock=sock)
 
 
+def _flatpak_app_installed(app_id: str) -> bool:
+    # Cheap path checks first (avoid calling flatpak every status refresh)
+    for base in (os.path.expanduser("~/.local/share/flatpak/exports/bin"),
+                 "/var/lib/flatpak/exports/bin"):
+        if os.path.exists(os.path.join(base, app_id)):
+            return True
+    flatpak = shutil.which("flatpak")
+    if not flatpak:
+        return False
+    try:
+        res = subprocess.run(
+            [flatpak, "info", "--show-commit", app_id],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def system_eq_info() -> dict:
-    path = shutil.which("easyeffects")
-    if path:
-        return {"available": True, "name": "Easy Effects", "cmd": [path]}
-    return {"available": False, "name": "Easy Effects", "cmd": []}
+    candidates = [
+        ("Easy Effects", ["easyeffects"]),
+        ("PulseEffects", ["pulseeffects"]),
+        ("JamesDSP", ["jamesdsp"]),
+    ]
+    for name, cmd in candidates:
+        path = shutil.which(cmd[0])
+        if path:
+            return {
+                "available": True,
+                "name": name,
+                "cmd": [path],
+                "installHint": "",
+            }
+
+    # Flatpak fallback (only if native app not found)
+    if _flatpak_app_installed("com.github.wwmm.easyeffects"):
+        flatpak = shutil.which("flatpak")
+        if flatpak:
+            return {
+                "available": True,
+                "name": "Easy Effects (Flatpak)",
+                "cmd": [flatpak, "run", "com.github.wwmm.easyeffects"],
+                "installHint": "",
+            }
+
+    return {
+        "available": False,
+        "name": "Easy Effects",
+        "cmd": [],
+        "installHint": (
+            "Системный эквалайзер не найден. Рекомендуется Easy Effects (для PipeWire). "
+            "Установите Easy Effects через менеджер пакетов вашего дистрибутива или как Flatpak "
+            "(com.github.wwmm.easyeffects), затем откройте этот пункт снова. "
+            "Также поддерживаются JamesDSP и PulseEffects."
+        ),
+    }
 
 
 def other_sock() -> str:
@@ -1123,6 +1195,21 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
                     paused = mpv_prop("pause", True)
                     pos_sec = mpv_prop("time-pos", 0.0) or 0.0
                     dur_sec = mpv_prop("duration", 0.0) or (track.get("durationMs", 0) / 1000.0)
+                    # Защита: если mpv не запускает воспроизведение несколько раз подряд,
+                    # не перебираем всю очередь за секунды, а останавливаемся с понятным сообщением.
+                    if idle is True:
+                        streak = int(state.get("idleAdvanceStreak", 0) or 0) + 1
+                        state["idleAdvanceStreak"] = streak
+                        if streak >= 3 and not err:
+                            err = "Не удалось запустить воспроизведение (проверьте аудиоустройство и эквалайзер)"
+                            state["wantPlay"] = False
+                            state["stopped"] = True
+                            state.pop("idleAdvanceStreak", None)
+                            extra_msg = err
+                            diag("idle_advance_stop", streak=streak, index=state.get("index"))
+                        save_state(state)
+                    else:
+                        state.pop("idleAdvanceStreak", None)
             finally:
                 release_state_lock(lock)
 
@@ -1180,7 +1267,8 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
         "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
         "eqAvailable": True,
         "systemEqAvailable": bool(sys_eq["available"]),
-        "systemEqName": sys_eq["name"],
+        "systemEqName": sys_eq.get("name", "Easy Effects"),
+        "systemEqHint": sys_eq.get("installHint", ""),
         "collections": collections,
         "recentArtists": recent,
         "message": extra_msg,
@@ -1434,6 +1522,9 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
                     batch_id=batch_id,
                     from_=radio_started_from(state),
                 )
+            if state.get("stopped") and state.get("index", 0) >= len(state.get("queue") or []):
+                state["index"] = 0
+            state.pop("idleAdvanceStreak", None)
             return play_track_at(token, state, state.get("index", 0))
         mpv_ipc(["set_property", "pause", False])
         state["wantPlay"] = True
@@ -1578,10 +1669,10 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
                     stdin=subprocess.DEVNULL,
                     start_new_session=True,
                 )
-                return "Открываю Easy Effects"
+                return f"Открываю {info['name']}"
             except Exception:
-                return "Не удалось открыть Easy Effects"
-        return "Easy Effects не установлен (системный эквалайзер для PipeWire)"
+                return f"Не удалось открыть {info['name']}"
+        return info.get("installHint") or "Системный эквалайзер не найден. Рекомендуется установить Easy Effects через менеджер пакетов или Flatpak (com.github.wwmm.easyeffects)."
 
     if action == "like":
         track = state.get("currentTrack") or {}
@@ -1717,11 +1808,11 @@ def main() -> None:
                     stdin=subprocess.DEVNULL,
                     start_new_session=True,
                 )
-                print(json.dumps({"ok": True, "message": "Открываю Easy Effects"}, ensure_ascii=False))
+                print(json.dumps({"ok": True, "message": f"Открываю {info['name']}"}, ensure_ascii=False))
             except Exception:
-                print(json.dumps({"ok": False, "message": "Не удалось открыть Easy Effects"}, ensure_ascii=False))
+                print(json.dumps({"ok": False, "message": f"Не удалось открыть {info['name']}"}, ensure_ascii=False))
         else:
-            print(json.dumps({"ok": False, "message": "Easy Effects не установлен (системный эквалайзер для PipeWire)"}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "message": info.get("installHint") or "Системный эквалайзер не найден. Рекомендуется установить Easy Effects через менеджер пакетов или Flatpak (com.github.wwmm.easyeffects)."}, ensure_ascii=False))
         return
 
     state = load_state()
@@ -1789,7 +1880,8 @@ def main() -> None:
             "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
             "eqAvailable": False,
             "systemEqAvailable": bool(sys_eq["available"]),
-            "systemEqName": sys_eq["name"],
+            "systemEqName": sys_eq.get("name", "Easy Effects"),
+            "systemEqHint": sys_eq.get("installHint", ""),
             "message": "Укажите OAuth-токен в настройках для автономной работы" if args.action else "",
         }, ensure_ascii=False))
         return
@@ -1816,7 +1908,8 @@ def main() -> None:
         "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
         "eqAvailable": False,
         "systemEqAvailable": bool(sys_eq["available"]),
-        "systemEqName": sys_eq["name"],
+        "systemEqName": sys_eq.get("name", "Easy Effects"),
+        "systemEqHint": sys_eq.get("installHint", ""),
         "recentArtists": (state.get("recentArtists") or [])[:10],
         "message": mpris_msg,
     }, ensure_ascii=False))

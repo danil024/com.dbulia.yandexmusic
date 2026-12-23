@@ -28,6 +28,13 @@ PlasmoidItem {
     property bool isLiked: false
     property bool isDisliked: false
     property string playMode: "sequential"
+    property string eqPreset: "off"
+    property var eqPresets: [{ id: "off", label: "Выключен" }]
+    property bool eqAvailable: false
+    property bool eqStatusReady: false
+    property bool systemEqAvailable: false
+    property string systemEqName: "Easy Effects"
+    property string systemEqHint: ""
     property string statusMsg: ""
     property var recentArtists: []
     property var collections: [{ id: "likes", title: "Мне нравится", count: 0 }]
@@ -155,6 +162,15 @@ PlasmoidItem {
                     }
                     if (parsed.systemEqAvailable !== undefined) {
                         root.systemEqAvailable = !!parsed.systemEqAvailable;
+                    }
+                    if (parsed.systemEqName !== undefined) {
+                        root.systemEqName = parsed.systemEqName || "Easy Effects";
+                    }
+                    if (parsed.systemEqHint !== undefined) {
+                        root.systemEqHint = parsed.systemEqHint || "";
+                    }
+                    if (parsed.mode !== undefined || parsed.eqAvailable !== undefined) {
+                        root.eqStatusReady = true;
                     }
                     if (parsed.recentArtists !== undefined) {
                         root.recentArtists = parsed.recentArtists;
