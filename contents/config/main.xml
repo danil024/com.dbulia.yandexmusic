@@ -14,19 +14,10 @@
         <entry name="showCover" type="Bool">
             <default>true</default>
         </entry>
-        <entry name="showAlbum" type="Bool">
-            <default>true</default>
-        </entry>
         <entry name="showProgress" type="Bool">
             <default>true</default>
         </entry>
         <entry name="showVolume" type="Bool">
-            <default>true</default>
-        </entry>
-        <entry name="showMoodWheel" type="Bool">
-            <default>true</default>
-        </entry>
-        <entry name="showSidebar" type="Bool">
             <default>true</default>
         </entry>
         <entry name="yandexToken" type="String">

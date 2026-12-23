@@ -28,6 +28,7 @@ PlasmoidItem {
     property bool isLiked: false
     property bool isDisliked: false
     property string playMode: "sequential"
+    property string stationId: ""
     property string eqPreset: "off"
     property var eqPresets: [{ id: "off", label: "Выключен" }]
     property bool eqAvailable: false
@@ -44,6 +45,9 @@ PlasmoidItem {
     property int moodIndex: 0
     property int reloadSeq: 0
     property var diagPending: ({})
+    property bool refreshInFlight: false
+    property string refreshCmd: ""
+    property var actionsInFlight: ({})
 
     readonly property var moods: [
         { label: "Моя волна", station: "user:onyourwave", color: "#fa2d48" },
@@ -86,20 +90,44 @@ PlasmoidItem {
         pending.ts = Date.now();
         pending.attempts += 1;
         root.diagPending[cmd] = pending;
-        console.log("ymusic diag requested source=" + source + " ts=" + pending.ts + " attempts=" + pending.attempts);
         executable.connectSource(cmd);
+        return cmd;
     }
 
     function refresh() {
-        runScript("");
+        if (root.refreshInFlight) return;
+        var cmd = root.runScript("");
+        if (cmd) {
+            root.refreshCmd = cmd;
+            root.refreshInFlight = true;
+        }
     }
 
     function sendAction(action, value) {
+        var guarded = action !== "volume" && action !== "seek";
+        if (guarded && root.actionsInFlight[action]) return;
         var args = "--action " + action;
         if (value !== undefined && value !== null) {
             args += " --value " + value;
         }
-        runScript(args);
+        var cmd = root.runScript(args);
+        if (guarded && cmd) {
+            root.actionsInFlight[action] = cmd;
+        }
+    }
+
+    function showStatusMessage(text) {
+        var msg = text || "";
+        root.statusMsg = msg;
+        if (msg.length > 0) {
+            msgClearTimer.restart();
+        } else {
+            msgClearTimer.stop();
+        }
+    }
+
+    function clearStatusMessage() {
+        root.showStatusMessage("");
     }
 
     function triggerStationSwitch() {
@@ -121,6 +149,15 @@ PlasmoidItem {
 
         onNewData: (sourceName, data) => {
             var stdout = data["stdout"] || "";
+            if (sourceName === root.refreshCmd) {
+                root.refreshInFlight = false;
+                root.refreshCmd = "";
+            }
+            for (var actKey in root.actionsInFlight) {
+                if (root.actionsInFlight[actKey] === sourceName) {
+                    delete root.actionsInFlight[actKey];
+                }
+            }
             var pending = root.diagPending[sourceName] || { source: "?", ts: 0, attempts: 0 };
             delete root.diagPending[sourceName];
             executable.disconnectSource(sourceName);
@@ -150,6 +187,9 @@ PlasmoidItem {
                     }
                     if (parsed.playMode) {
                         root.playMode = parsed.playMode;
+                    }
+                    if (parsed.station !== undefined) {
+                        root.stationId = parsed.station || "";
                     }
                     if (parsed.eqPreset !== undefined) {
                         root.eqPreset = parsed.eqPreset || "off";
@@ -190,13 +230,14 @@ PlasmoidItem {
                         root.collectionTitle = parsed.collectionTitle;
                     }
                     if (parsed.message && parsed.message.length > 0) {
-                        root.statusMsg = parsed.message;
-                        msgClearTimer.restart();
+                        root.showStatusMessage(parsed.message);
+                    }
+                    if (parsed.status === "Playing" && root.statusMsg.indexOf("таймер сна") === 0) {
+                        root.clearStatusMessage();
                     }
                 } catch (e) {
                 }
             }
-            console.log("ymusic diag response source=" + pending.source + " dt_ms=" + (pending.ts ? Date.now() - pending.ts : -1) + " attempts=" + pending.attempts + " stdout_len=" + stdout.trim().length + " json_ok=" + ok);
         }
     }
 
@@ -224,6 +265,22 @@ PlasmoidItem {
     }
 
     Timer {
+        id: refreshWatchdogTimer
+        interval: 15000
+        repeat: false
+        running: root.refreshInFlight
+        onTriggered: {
+            if (root.refreshInFlight && root.refreshCmd.length > 0) {
+                console.log("ymusic diag refresh TIMEOUT");
+                executable.disconnectSource(root.refreshCmd);
+                delete root.diagPending[root.refreshCmd];
+                root.refreshInFlight = false;
+                root.refreshCmd = "";
+            }
+        }
+    }
+
+    Timer {
         id: diagWatchdogTimer
         interval: 2000
         running: true
@@ -235,6 +292,13 @@ PlasmoidItem {
                 if (!p.warned && p.ts && now - p.ts > 10000) {
                     p.warned = true;
                     console.log("ymusic diag TIMEOUT source=" + p.source + " age_ms=" + (now - p.ts) + " attempts=" + p.attempts);
+                }
+                if (p.ts && now - p.ts > 120000) {
+                    for (var actKey in root.actionsInFlight) {
+                        if (root.actionsInFlight[actKey] === key) {
+                            delete root.actionsInFlight[actKey];
+                        }
+                    }
                 }
             }
         }

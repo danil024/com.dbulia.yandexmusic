@@ -12,11 +12,8 @@ KCM.SimpleKCM {
     property alias cfg_showTitle: showTitleCheck.checked
     property alias cfg_title: titleField.text
     property alias cfg_showCover: showCoverCheck.checked
-    property alias cfg_showAlbum: showAlbumCheck.checked
     property alias cfg_showProgress: showProgressCheck.checked
     property alias cfg_showVolume: showVolumeCheck.checked
-    property alias cfg_showMoodWheel: showMoodWheelCheck.checked
-    property alias cfg_showSidebar: showSidebarCheck.checked
     property alias cfg_yandexToken: tokenField.text
     property alias cfg_downloadDir: downloadDirField.text
     property alias cfg_autoScale: autoScaleCheck.checked
@@ -138,11 +135,6 @@ KCM.SimpleKCM {
         }
 
         QQC2.CheckBox {
-            id: showAlbumCheck
-            text: "Показывать название альбома"
-        }
-
-        QQC2.CheckBox {
             id: showProgressCheck
             text: "Показывать шкалу времени"
         }
@@ -150,16 +142,6 @@ KCM.SimpleKCM {
         QQC2.CheckBox {
             id: showVolumeCheck
             text: "Показывать регулятор громкости"
-        }
-
-        QQC2.CheckBox {
-            id: showMoodWheelCheck
-            text: "Показывать выбор волны"
-        }
-
-        QQC2.CheckBox {
-            id: showSidebarCheck
-            text: "Показывать боковую панель волн и «В стиле»"
         }
 
         Kirigami.Separator {

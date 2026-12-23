@@ -11,7 +11,6 @@ Item {
 
     required property var rootItem
     property int reloadSeq: 0
-    property string activeWaveTitle: ""
     property string activeStationId: "user:onyourwave"
     readonly property string drawerTitle: fullRep.rootItem.collectionTitle || "Мне нравится"
     property int waveMenuTab: 0
@@ -44,9 +43,18 @@ Item {
     readonly property real popupScale: Math.max(1.0, fullRep.uiScale)
     readonly property real popupMargin: Math.round(10 * fullRep.popupScale)
 
-    readonly property real menuFontPx: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
-    readonly property real menuSmallFontPx: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.84 * fullRep.uiScale)
-    readonly property real menuTitleFontPx: Math.round(Kirigami.Theme.defaultFont.pixelSize * 1.05 * fullRep.uiScale)
+    // Единая типографика плазмоида: один системный шрифт и фиксированная шкала.
+    readonly property string fontFamily: Kirigami.Theme.defaultFont.family
+    readonly property int baseFontPx: Kirigami.Theme.defaultFont.pixelSize
+    readonly property int fontDisplayPx: Math.max(14, Math.round(baseFontPx * 1.22 * fullRep.uiScale))
+    readonly property int fontTitlePx: Math.max(11, Math.round(baseFontPx * 1.05 * fullRep.uiScale))
+    readonly property int fontBodyPx: Math.max(10, Math.round(baseFontPx * 0.95 * fullRep.uiScale))
+    readonly property int fontCalloutPx: Math.max(9, Math.round(baseFontPx * 0.87 * fullRep.uiScale))
+    readonly property int fontCaptionPx: Math.max(8, Math.round(baseFontPx * 0.8 * fullRep.uiScale))
+    readonly property int fontMicroPx: Math.max(8, Math.round(baseFontPx * 0.72 * fullRep.uiScale))
+    readonly property int menuFontPx: fontBodyPx
+    readonly property int menuSmallFontPx: fontCaptionPx
+    readonly property int menuTitleFontPx: fontTitlePx
     readonly property real menuRowPad: Math.round(7 * fullRep.uiScale)
     readonly property real menuGap: Math.round(7 * fullRep.uiScale)
     readonly property real menuDotW: Math.round(9 * fullRep.uiScale)
@@ -57,17 +65,17 @@ Item {
 
     FontMetrics {
         id: menuMetrics
-        font.family: Kirigami.Theme.smallFont.family
+        font.family: fullRep.fontFamily
         font.pixelSize: fullRep.menuFontPx
     }
     FontMetrics {
         id: menuSmallMetrics
-        font.family: Kirigami.Theme.smallFont.family
+        font.family: fullRep.fontFamily
         font.pixelSize: fullRep.menuSmallFontPx
     }
     FontMetrics {
         id: menuTitleMetrics
-        font.family: Kirigami.Theme.defaultFont.family
+        font.family: fullRep.fontFamily
         font.pixelSize: fullRep.menuTitleFontPx
     }
 
@@ -91,7 +99,7 @@ Item {
         var gap = fullRep.menuGap;
         var rowPad = fullRep.menuRowPad;
         var title = fullRep.waveMenuTab === 0 ? "Волны" : (fullRep.waveMenuTab === 1 ? "Настроение" : "Коллекция");
-        var headerW = fullRep.menuTextWidth(title);
+        var headerW = fullRep.menuTextWidth(title, menuTitleMetrics);
         if (fullRep.waveMenuTab === 2 && fullRep.rootItem.hasToken)
             headerW += Math.round(6 * fullRep.uiScale) + Math.round(Kirigami.Units.gridUnit * 1.6 * fullRep.uiScale);
         var best = headerW;
@@ -131,7 +139,7 @@ Item {
             : (playlistDialog.editMode === "rename" ? "Переименовать плейлист" : "Удалить плейлист?");
         var accept = playlistDialog.editMode === "create" ? "Создать"
             : (playlistDialog.editMode === "rename" ? "Сохранить" : "Удалить");
-        var best = fullRep.menuTextWidth(title);
+        var best = fullRep.menuTextWidth(title, menuTitleMetrics);
         if (playlistDialog.editMode === "delete") {
             var msg = "«" + playlistDialog.editTitle + "» — это действие нельзя отменить.";
             var msgW = fullRep.menuTextWidth(msg);
@@ -416,10 +424,8 @@ Item {
         var item = list[fullRep.wheelWaveIndex];
         fullRep.activeStationId = item.station;
         if (item.isArtist) {
-            fullRep.activeWaveTitle = "В стиле: " + item.title;
             fullRep.rootItem.sendAction("in_style", fullRep.playlistArg(item.title));
         } else {
-            fullRep.activeWaveTitle = item.title;
             fullRep.rootItem.sendAction("station", item.station);
         }
         wavePopup.close();
@@ -430,7 +436,6 @@ Item {
         var moods = fullRep.rootItem.moods || [];
         if (fullRep.wheelMoodIndex < 0 || fullRep.wheelMoodIndex >= moods.length) return;
         var item = moods[fullRep.wheelMoodIndex];
-        fullRep.activeWaveTitle = item.label;
         fullRep.activeStationId = item.station;
         fullRep.rootItem.moodIndex = fullRep.wheelMoodIndex;
         fullRep.rootItem.triggerStationSwitch();
@@ -443,7 +448,6 @@ Item {
         if (fullRep.wheelCollectionIndex < 0 || fullRep.wheelCollectionIndex >= cols.length) return;
         var item = cols[fullRep.wheelCollectionIndex];
         fullRep.rootItem.collectionTitle = item.title;
-        fullRep.activeWaveTitle = item.title;
         fullRep.activeStationId = "collection:" + item.id;
         fullRep.rootItem.sendAction("collection", item.id);
         wavePopup.close();
@@ -455,6 +459,19 @@ Item {
         if (idx < view.indexAt(1, view.contentY + 1) || idx > view.indexAt(1, view.contentY + view.height - 1)) {
             view.positionViewAtIndex(idx, ListView.Contain);
         }
+    }
+
+    Connections {
+        target: fullRep.rootItem
+        function onStationIdChanged() {
+            if (fullRep.rootItem.stationId && fullRep.rootItem.stationId !== fullRep.activeStationId)
+                fullRep.activeStationId = fullRep.rootItem.stationId;
+        }
+    }
+
+    Component.onCompleted: {
+        if (fullRep.rootItem.stationId)
+            fullRep.activeStationId = fullRep.rootItem.stationId;
     }
 
     Connections {
@@ -493,7 +510,13 @@ Item {
         ? Math.max(0.75, Math.min(2.0, width / (Kirigami.Units.gridUnit * 40)))
         : Math.max(0.6, Math.min(2.2, (Plasmoid.configuration.manualScale ?? 100) / 100.0))
 
-    readonly property color accent: Kirigami.Theme.highlightColor
+    readonly property color accent: {
+        var raw = String(Plasmoid.configuration.accentColor || "").trim();
+        if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(raw)) {
+            return raw;
+        }
+        return Kirigami.Theme.highlightColor;
+    }
     readonly property color menuBg: Qt.rgba(Kirigami.Theme.backgroundColor.r, Kirigami.Theme.backgroundColor.g, Kirigami.Theme.backgroundColor.b, 0.96)
     readonly property color menuBgAlt: Qt.rgba(Kirigami.Theme.alternateBackgroundColor.r, Kirigami.Theme.alternateBackgroundColor.g, Kirigami.Theme.alternateBackgroundColor.b, 0.92)
     readonly property color menuText: Kirigami.Theme.textColor
@@ -505,7 +528,6 @@ Item {
     readonly property color menuHover: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.06)
     readonly property color menuActive: Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.14)
     readonly property int menuRadius: Math.round(16 * fullRep.uiScale)
-    readonly property color waveColor: fullRep.rootItem.moods[fullRep.rootItem.moodIndex].color
     readonly property bool managingUserPlaylist: fullRep.activeStationId.indexOf("collection:") === 0
         && fullRep.activeStationId !== "collection:likes"
     readonly property bool showCover: Plasmoid.configuration.showCover ?? true
@@ -543,6 +565,9 @@ Item {
         if (fullRep.rootItem.playbackStatus === "Playing") {
             fullRep.rootItem.sendAction("pause");
         } else {
+            if (fullRep.rootItem.statusMsg.indexOf("таймер сна") === 0) {
+                fullRep.rootItem.clearStatusMessage();
+            }
             fullRep.rootItem.sendAction("play");
         }
     }
@@ -613,7 +638,7 @@ Item {
         running: fullRep.rootItem.playbackStatus === "Playing"
         onTriggered: {
             if (fullRep.rootItem.playbackStatus === "Playing") {
-                fullRep.rootItem.statusMsg = "Пауза: таймер сна (" + fullRep.sleepTimeoutMin + " мин)";
+                fullRep.rootItem.showStatusMessage("Пауза: таймер сна (" + fullRep.sleepTimeoutMin + " мин)");
                 fullRep.rootItem.sendAction("pause");
             }
         }
@@ -813,21 +838,21 @@ Item {
                     ? (fullRep.rootItem.trackTitle || "Яндекс Музыка")
                     : (fullRep.rootItem.trackTitle || "Автономный режим")
                 color: "#ffffff"
+                font.family: fullRep.fontFamily
                 font.weight: Font.Bold
-                font.pixelSize: Math.max(12, Math.round(Kirigami.Theme.defaultFont.pixelSize * 1.15 * fullRep.uiScale))
+                font.pixelSize: fullRep.fontDisplayPx
                 elide: Text.ElideRight
             }
 
             QQC2.Label {
                 Layout.fillWidth: true
-                text: fullRep.rootItem.statusMsg.length > 0
-                    ? fullRep.rootItem.statusMsg
-                    : (fullRep.rootItem.playerActive
-                        ? (fullRep.rootItem.trackArtist || "Нажмите ▶ или выберите волну")
-                        : "Укажите OAuth-токен в настройках")
-                color: fullRep.rootItem.statusMsg.length > 0 ? fullRep.accent : "#a6a6ae"
+                text: fullRep.rootItem.playerActive
+                    ? (fullRep.rootItem.trackArtist || "Нажмите ▶ или выберите волну")
+                    : "Укажите OAuth-токен в настройках"
+                color: "#a6a6ae"
+                font.family: fullRep.fontFamily
                 font.weight: Font.Medium
-                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale))
+                font.pixelSize: fullRep.fontBodyPx
                 elide: Text.ElideRight
             }
 
@@ -912,13 +937,15 @@ Item {
                         ? fullRep.rootItem.formatTime(Math.round(fullRep.rootItem.lengthUs * scrubberWrap.seekRatio))
                         : fullRep.rootItem.formatTime(fullRep.rootItem.positionUs)
                     color: "#8e8e95"
-                    font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.82 * fullRep.uiScale))
+                    font.family: fullRep.fontFamily
+                    font.pixelSize: fullRep.fontCaptionPx
                 }
                 Item { Layout.fillWidth: true }
                 QQC2.Label {
                     text: fullRep.rootItem.formatTime(fullRep.rootItem.lengthUs)
                     color: "#8e8e95"
-                    font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.82 * fullRep.uiScale))
+                    font.family: fullRep.fontFamily
+                    font.pixelSize: fullRep.fontCaptionPx
                 }
             }
         }
@@ -1197,7 +1224,7 @@ Item {
                             var ctx = getContext("2d");
                             ctx.clearRect(0, 0, width, height);
                             var active = available && preset !== "off";
-                            ctx.strokeStyle = active ? fullRep.accentColor : (available ? "#d8d8de" : "#88888e");
+                            ctx.strokeStyle = active ? fullRep.accent : (available ? "#d8d8de" : "#88888e");
                             ctx.lineWidth = Math.max(1.4, width * 0.07);
                             ctx.lineCap = "round";
                             var bars = [0.35, 0.75, 0.5, 0.9, 0.45];
@@ -1224,7 +1251,7 @@ Item {
                                                                           width, height)
                         x: fittedPos.x
                         y: fittedPos.y
-                        width: fullRep.popupFitWidth(eqBtn, Math.round(210 * fullRep.popupScale))
+                        width: fullRep.popupFitWidth(eqBtn, Math.round(240 * fullRep.popupScale))
                         padding: Math.round(8 * fullRep.uiScale)
                         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutsideParent
 
@@ -1249,8 +1276,9 @@ Item {
                             QQC2.Label {
                                 text: "Эквалайзер"
                                 color: fullRep.menuText
+                                font.family: fullRep.fontFamily
                                 font.weight: Font.DemiBold
-                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9 * fullRep.uiScale))
+                                font.pixelSize: fullRep.fontTitlePx
                             }
 
                             QQC2.Label {
@@ -1261,7 +1289,8 @@ Item {
                                     ? "Встроенные пресеты сейчас недоступны (ожидание ответа плеера)."
                                     : "Встроенные пресеты работают в режиме токена (mpv). Включите токен в настройках виджета или используйте системный эквалайзер."
                                 color: fullRep.menuSubText
-                                font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.75 * fullRep.uiScale))
+                                font.family: fullRep.fontFamily
+                                font.pixelSize: fullRep.fontMicroPx
                             }
 
                             QQC2.Label {
@@ -1270,7 +1299,8 @@ Item {
                                 wrapMode: Text.WordWrap
                                 text: "Загружаю состояние эквалайзера…"
                                 color: fullRep.menuSubText
-                                font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.75 * fullRep.uiScale))
+                                font.family: fullRep.fontFamily
+                                font.pixelSize: fullRep.fontMicroPx
                             }
 
                             Repeater {
@@ -1278,6 +1308,7 @@ Item {
                                 delegate: QQC2.Button {
                                     required property var modelData
                                     required property int index
+                                    readonly property bool selected: fullRep.rootItem.eqPreset === modelData.id
                                     Layout.fillWidth: true
                                     enabled: fullRep.rootItem.eqAvailable
                                     flat: true
@@ -1289,7 +1320,9 @@ Item {
                                     contentItem: QQC2.Label {
                                         text: parent.text
                                         color: fullRep.rootItem.eqAvailable ? fullRep.menuText : fullRep.menuSubText
-                                        font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.82 * fullRep.uiScale))
+                                        font.family: fullRep.fontFamily
+                                        font.weight: parent.selected ? Font.Medium : Font.Normal
+                                        font.pixelSize: fullRep.fontBodyPx
                                         verticalAlignment: Text.AlignVCenter
                                         elide: Text.ElideRight
                                     }
@@ -1318,7 +1351,9 @@ Item {
                                 contentItem: QQC2.Label {
                                     text: parent.text
                                     color: fullRep.menuText
-                                    font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.8 * fullRep.uiScale))
+                                    font.family: fullRep.fontFamily
+                                    font.weight: Font.Medium
+                                    font.pixelSize: fullRep.fontBodyPx
                                     verticalAlignment: Text.AlignVCenter
                                     elide: Text.ElideRight
                                 }
@@ -1334,7 +1369,8 @@ Item {
                                 wrapMode: Text.WordWrap
                                 text: "Совет: установите Easy Effects для системного эквалайзера (PipeWire). Установить можно через менеджер пакетов вашего дистрибутива или как Flatpak (com.github.wwmm.easyeffects). Также поддерживаются JamesDSP и PulseEffects."
                                 color: fullRep.menuSubText
-                                font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.72 * fullRep.uiScale))
+                                font.family: fullRep.fontFamily
+                                font.pixelSize: fullRep.fontMicroPx
                             }
                         }
                     }
@@ -1456,8 +1492,9 @@ Item {
                                     Layout.alignment: Qt.AlignHCenter
                                     text: Math.round(fullRep.rootItem.volume * 100) + "%"
                                     color: fullRep.menuSubText
+                                    font.family: fullRep.fontFamily
                                     font.weight: Font.Medium
-                                    font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.78 * fullRep.uiScale))
+                                    font.pixelSize: fullRep.fontCalloutPx
                                 }
 
                                 Item {
@@ -1660,8 +1697,9 @@ Item {
                                         Layout.fillWidth: true
                                         text: modelData.label
                                         color: fullRep.menuText
+                                        font.family: fullRep.fontFamily
                                         font.weight: selected || preview ? Font.Medium : Font.Normal
-                                        font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                                        font.pixelSize: fullRep.fontBodyPx
                                     }
                                     Kirigami.Icon {
                                         Layout.preferredWidth: Math.round(Kirigami.Units.gridUnit * 0.8 * fullRep.uiScale)
@@ -1776,11 +1814,96 @@ Item {
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                             color: navChip.chipActive ? fullRep.menuText : fullRep.menuSubText
-                            font.weight: navChip.chipActive ? Font.DemiBold : Font.Normal
-                            font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.86 * fullRep.uiScale))
+                            font.family: fullRep.fontFamily
+                            font.weight: navChip.chipActive ? Font.DemiBold : Font.Medium
+                            font.pixelSize: fullRep.fontCalloutPx
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Системные уведомления: верхняя акцентная полоса внутри пилюли плазмоида.
+    // Тянется по всей ширине, повторяет скругление верхних углов пилюли и плавно
+    // растворяется книзу; не подменяет название трека и исполнителя.
+    Canvas {
+        id: statusRibbon
+        z: 5
+        readonly property int ribbonTextPx: fullRep.fontCalloutPx
+        property color tint: fullRep.accent
+        property real scaleFactor: fullRep.uiScale
+        onTintChanged: requestPaint()
+        onScaleFactorChanged: requestPaint()
+        onWidthChanged: requestPaint()
+        onHeightChanged: requestPaint()
+        FontMetrics {
+            id: statusRibbonMetrics
+            font.family: fullRep.fontFamily
+            font.pixelSize: statusRibbon.ribbonTextPx
+        }
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: Math.max(16, Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale))
+        opacity: 0
+        visible: opacity > 0.01
+        states: State {
+            name: "shown"
+            when: fullRep.rootItem.statusMsg.length > 0
+            PropertyChanges { target: statusRibbon; opacity: 1 }
+        }
+        transitions: Transition {
+            NumberAnimation { property: "opacity"; duration: 150; easing.type: Easing.OutCubic }
+        }
+        onPaint: {
+            var ctx = getContext("2d");
+            var w = statusRibbon.width;
+            var h = statusRibbon.height;
+            var c = statusRibbon.tint;
+            ctx.clearRect(0, 0, w, h);
+            var r = Math.min(Math.round(22 * statusRibbon.scaleFactor), w / 2, h);
+            var g = ctx.createLinearGradient(0, 0, 0, h);
+            g.addColorStop(0.0, Qt.rgba(c.r, c.g, c.b, 0.32));
+            g.addColorStop(0.55, Qt.rgba(c.r, c.g, c.b, 0.13));
+            g.addColorStop(1.0, Qt.rgba(c.r, c.g, c.b, 0.0));
+            ctx.fillStyle = g;
+            ctx.beginPath();
+            ctx.moveTo(0, h);
+            ctx.lineTo(0, r);
+            ctx.arc(r, r, r, Math.PI, 1.5 * Math.PI);
+            ctx.lineTo(w - r, 0);
+            ctx.arc(w - r, r, r, 1.5 * Math.PI, 2 * Math.PI);
+            ctx.lineTo(w, h);
+            ctx.closePath();
+            ctx.fill();
+        }
+
+        RowLayout {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: parent.top
+            anchors.topMargin: Math.round(5 * fullRep.uiScale)
+            width: Math.min(parent.width - Math.round(48 * fullRep.uiScale),
+                            fullRep.menuTextWidth(fullRep.rootItem.statusMsg, statusRibbonMetrics) + Math.round(24 * fullRep.uiScale))
+            spacing: Math.round(6 * fullRep.uiScale)
+
+            Rectangle {
+                Layout.preferredWidth: Math.max(4, Math.round(5 * fullRep.uiScale))
+                Layout.preferredHeight: Layout.preferredWidth
+                radius: width / 2
+                color: fullRep.accent
+            }
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                text: fullRep.rootItem.statusMsg
+                color: "#ffffff"
+                font.family: fullRep.fontFamily
+                font.weight: Font.Medium
+                font.pixelSize: statusRibbon.ribbonTextPx
+                elide: Text.ElideRight
+                horizontalAlignment: Text.AlignHCenter
+                maximumLineCount: 1
             }
         }
     }
@@ -1847,8 +1970,9 @@ Item {
                     Layout.fillWidth: true
                     text: fullRep.waveMenuTab === 0 ? "Волны" : (fullRep.waveMenuTab === 1 ? "Настроение" : "Коллекция")
                     color: fullRep.menuSubText
+                    font.family: fullRep.fontFamily
                     font.weight: Font.DemiBold
-                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                    font.pixelSize: fullRep.fontTitlePx
                 }
 
                 QQC2.ToolButton {
@@ -1913,10 +2037,8 @@ Item {
                             wavePopup.close();
                             fullRep.activeStationId = modelData.station;
                             if (modelData.isArtist) {
-                                fullRep.activeWaveTitle = "В стиле: " + modelData.title;
                                 fullRep.rootItem.sendAction("in_style", "\"" + modelData.title.replace(/"/g, "") + "\"");
                             } else {
-                                fullRep.activeWaveTitle = modelData.title;
                                 fullRep.rootItem.sendAction("station", modelData.station);
                             }
                         }
@@ -1937,8 +2059,9 @@ Item {
                                 Layout.fillWidth: true
                                 text: modelData.sub.length > 0 ? (modelData.title + " · " + modelData.sub) : modelData.title
                                 color: fullRep.menuText
+                                font.family: fullRep.fontFamily
                                 font.weight: selected ? Font.Medium : Font.Normal
-                                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                                font.pixelSize: fullRep.fontBodyPx
                                 elide: Text.ElideRight
                             }
                             Kirigami.Icon {
@@ -1976,7 +2099,6 @@ Item {
                         implicitHeight: Math.round(Kirigami.Units.gridUnit * 1.95 * fullRep.uiScale)
                         onClicked: {
                             wavePopup.close();
-                            fullRep.activeWaveTitle = modelData.label;
                             fullRep.activeStationId = modelData.station;
                             fullRep.rootItem.moodIndex = index;
                             fullRep.rootItem.triggerStationSwitch();
@@ -1998,8 +2120,9 @@ Item {
                                 Layout.fillWidth: true
                                 text: modelData.label
                                 color: fullRep.menuText
+                                font.family: fullRep.fontFamily
                                 font.weight: selected ? Font.Medium : Font.Normal
-                                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                                font.pixelSize: fullRep.fontBodyPx
                                 elide: Text.ElideRight
                             }
                             Kirigami.Icon {
@@ -2039,7 +2162,6 @@ Item {
                         onClicked: {
                             wavePopup.close();
                             fullRep.rootItem.collectionTitle = modelData.title;
-                            fullRep.activeWaveTitle = modelData.title;
                             fullRep.activeStationId = "collection:" + modelData.id;
                             if (!fullRep.rootItem.hasToken) {
                                 fullRep.rootItem.collectionTracks = [];
@@ -2065,8 +2187,9 @@ Item {
                                 Layout.fillWidth: true
                                 text: modelData.count > 0 ? (modelData.title + " (" + modelData.count + ")") : modelData.title
                                 color: fullRep.menuText
+                                font.family: fullRep.fontFamily
                                 font.weight: selected ? Font.Medium : Font.Normal
-                                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                                font.pixelSize: fullRep.fontBodyPx
                                 elide: Text.ElideRight
                             }
                             Kirigami.Icon {
@@ -2149,8 +2272,9 @@ Item {
                 text: playlistDialog.editMode === "create" ? "Новый плейлист"
                     : (playlistDialog.editMode === "rename" ? "Переименовать плейлист" : "Удалить плейлист?")
                 color: fullRep.menuText
+                font.family: fullRep.fontFamily
                 font.weight: Font.DemiBold
-                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                font.pixelSize: fullRep.fontTitlePx
             }
 
             QQC2.Label {
@@ -2159,7 +2283,8 @@ Item {
                 wrapMode: Text.WordWrap
                 text: "«" + playlistDialog.editTitle + "» — это действие нельзя отменить."
                 color: fullRep.menuSubText
-                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                font.family: fullRep.fontFamily
+                font.pixelSize: fullRep.fontBodyPx
             }
 
             QQC2.TextField {
@@ -2168,7 +2293,8 @@ Item {
                 visible: playlistDialog.editMode !== "delete"
                 placeholderText: "Название плейлиста"
                 color: fullRep.menuText
-                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                font.family: fullRep.fontFamily
+                font.pixelSize: fullRep.fontBodyPx
                 selectByMouse: true
                 onAccepted: acceptBtn.clicked()
                 background: Rectangle {
@@ -2186,7 +2312,9 @@ Item {
                 QQC2.Button {
                     flat: true
                     text: "Отмена"
-                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                    font.family: fullRep.fontFamily
+                    font.weight: Font.Medium
+                    font.pixelSize: fullRep.fontCalloutPx
                     onClicked: playlistDialog.close()
                 }
                 QQC2.Button {
@@ -2194,7 +2322,9 @@ Item {
                     text: playlistDialog.editMode === "create" ? "Создать"
                         : (playlistDialog.editMode === "rename" ? "Сохранить" : "Удалить")
                     enabled: playlistDialog.editMode === "delete" || nameField.text.trim().length > 0
-                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                    font.family: fullRep.fontFamily
+                    font.weight: Font.Medium
+                    font.pixelSize: fullRep.fontCalloutPx
                     onClicked: {
                         if (playlistDialog.editMode === "create") {
                             fullRep.rootItem.sendAction("playlist_create", fullRep.playlistArg(nameField.text));
@@ -2204,7 +2334,6 @@ Item {
                         } else {
                             if (fullRep.activeStationId === "collection:" + playlistDialog.editKind) {
                                 fullRep.activeStationId = "user:onyourwave";
-                                fullRep.activeWaveTitle = "Моя волна";
                             }
                             fullRep.rootItem.sendAction("playlist_delete", fullRep.playlistArg(playlistDialog.editKind));
                         }
@@ -2269,8 +2398,9 @@ Item {
                         Layout.fillWidth: true
                         text: fullRep.drawerTitle
                         color: fullRep.menuText
+                        font.family: fullRep.fontFamily
                         font.weight: Font.DemiBold
-                        font.pixelSize: Math.round(Kirigami.Theme.defaultFont.pixelSize * 1.05 * fullRep.uiScale)
+                        font.pixelSize: fullRep.fontTitlePx
                         elide: Text.ElideRight
                     }
                     QQC2.Label {
@@ -2278,7 +2408,8 @@ Item {
                         visible: fullRep.rootItem.collectionTracks.length > 0
                         text: fullRep.rootItem.collectionTracks.length + " треков"
                         color: fullRep.menuSubText
-                        font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.86 * fullRep.uiScale))
+                        font.family: fullRep.fontFamily
+                        font.pixelSize: fullRep.fontCaptionPx
                         elide: Text.ElideRight
                     }
                 }
@@ -2287,7 +2418,9 @@ Item {
                     text: "Слушать"
                     icon.name: "media-playback-start"
                     visible: fullRep.rootItem.collectionTracks.length > 0
-                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                    font.family: fullRep.fontFamily
+                    font.weight: Font.Medium
+                    font.pixelSize: fullRep.fontCalloutPx
                     onClicked: {
                         fullRep.rootItem.collectionDrawerOpen = false;
                         fullRep.rootItem.sendAction("collection_play_at", 0);
@@ -2336,7 +2469,8 @@ Item {
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.WordWrap
                         color: fullRep.menuSubText
-                        font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                        font.family: fullRep.fontFamily
+                        font.pixelSize: fullRep.fontCalloutPx
                         text: fullRep.rootItem.hasToken
                             ? "Список пуст"
                             : "Для загрузки «Мне нравится» и плейлистов укажите OAuth-токен в настройках (⚙)"
@@ -2384,8 +2518,9 @@ Item {
                                     Layout.fillWidth: true
                                     text: modelData.title || "Без названия"
                                     color: fullRep.menuText
+                                    font.family: fullRep.fontFamily
                                     font.weight: Font.Medium
-                                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.98 * fullRep.uiScale)
+                                    font.pixelSize: fullRep.fontBodyPx
                                     elide: Text.ElideRight
                                 }
 
@@ -2393,7 +2528,8 @@ Item {
                                     Layout.fillWidth: true
                                     text: modelData.artist || ""
                                     color: fullRep.menuSubText
-                                    font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.84 * fullRep.uiScale)
+                                    font.family: fullRep.fontFamily
+                                    font.pixelSize: fullRep.fontCaptionPx
                                     elide: Text.ElideRight
                                 }
                             }
@@ -2401,7 +2537,8 @@ Item {
                             QQC2.Label {
                                 text: fullRep.rootItem.formatTime((modelData.durationMs || 0) * 1000)
                                 color: fullRep.menuSubText
-                                font.pixelSize: Math.round(Kirigami.Theme.smallFont.pixelSize * 0.82 * fullRep.uiScale)
+                                font.family: fullRep.fontFamily
+                                font.pixelSize: fullRep.fontCaptionPx
                             }
 
                             QQC2.ToolButton {
@@ -2423,4 +2560,5 @@ Item {
             }
         }
     }
+
 }
