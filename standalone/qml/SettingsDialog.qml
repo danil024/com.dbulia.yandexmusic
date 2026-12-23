@@ -27,8 +27,22 @@ QQC2.Dialog {
         sleepTimeoutSpin.value = Math.round(Number(ym.config.sleepTimeoutMin) || 40);
     }
 
+    function extractToken(raw) {
+        var s = String(raw || "").trim();
+        if (!s) return "";
+        var m = s.match(/access_token=([^&\s#]+)/);
+        if (m && m[1]) {
+            try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+        }
+        var m2 = s.match(/OAuth\s+([A-Za-z0-9_.-]+)/i);
+        if (m2 && m2[1]) return m2[1];
+        var m3 = s.match(/\b(y0_[A-Za-z0-9_-]{16,})\b/);
+        if (m3 && m3[1]) return m3[1];
+        return s;
+    }
+
     function saveValues() {
-        ym.config.yandexToken = tokenField.text.trim();
+        ym.config.yandexToken = extractToken(tokenField.text);
         ym.config.downloadDir = downloadDirField.text.trim() || "~/Music/YandexMusic";
         ym.config.showTitle = showTitleCheck.checked;
         ym.config.showCover = showCoverCheck.checked;
