@@ -21,6 +21,8 @@ LOCK_FILE = os.path.join(CACHE_DIR, "state.lock")
 DIAG_FILE = os.path.join(CACHE_DIR, "diagnostics.log")
 DIAG_MAX_BYTES = 512 * 1024
 DIAG_MAX_LINES = 2000
+CACHE_FILE = os.path.join(CACHE_DIR, "cache.json")
+FADE_GEN_FILE = os.path.join(CACHE_DIR, "fade.gen")
 ADVANCE_RETRY_COOLDOWN = 20.0  # пауза после неудачного перехода, чтобы не крутить волну каждые 2 с
 MPV_SOCKS = [
     f"/tmp/ymusic_mpv_{os.getuid()}_0.sock",
@@ -71,21 +73,36 @@ MOOD_ENERGY_MAP = {
 }
 
 
+def _ensure_cache_dir() -> None:
+    os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(CACHE_DIR, 0o700)
+    except Exception:
+        pass
+
+
 def diag(event: str, **fields) -> None:
     """Append a bounded JSON diagnostics record. Never raises, never logs tokens."""
     try:
         rec = {"ts": round(time.time(), 3), "pid": os.getpid(), "event": event}
         rec.update(fields)
         line = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        with open(DIAG_FILE, "a", encoding="utf-8") as f:
+        _ensure_cache_dir()
+        fd = os.open(DIAG_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.chmod(DIAG_FILE, 0o600)
+        except Exception:
+            pass
+        with os.fdopen(fd, "r+", encoding="utf-8") as f:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             try:
+                f.seek(0, os.SEEK_END)
                 f.write(line)
                 f.flush()
                 if f.tell() > DIAG_MAX_BYTES:
                     f.seek(0)
-                    kept = f.readlines()[-DIAG_MAX_LINES:]
+                    lines = f.read().splitlines(keepends=True)
+                    kept = lines[-DIAG_MAX_LINES:]
                     f.seek(0)
                     f.truncate()
                     f.writelines(kept)
@@ -103,12 +120,99 @@ def _diag_argv(argv: list[str]) -> list[str]:
         if skip:
             skip = False
             continue
+        if arg.startswith("--token="):
+            out.append("--token=<redacted>")
+            continue
         if arg == "--token" and i + 1 < len(argv):
             out.append("--token=<redacted>")
             skip = True
             continue
         out.append(arg if len(arg) <= 80 else arg[:80] + "...")
     return out
+
+
+def cache_get(key: str, ttl: float):
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        item = data.get(key) if isinstance(data, dict) else None
+        if not isinstance(item, dict):
+            return False, None
+        if time.time() - float(item.get("ts", 0) or 0) > ttl:
+            return False, None
+        return True, item.get("value")
+    except Exception:
+        return False, None
+
+
+def cache_set(key: str, value) -> None:
+    tmp = None
+    try:
+        _ensure_cache_dir()
+        data = {}
+        try:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except Exception:
+            pass
+        data[key] = {"ts": time.time(), "value": value}
+        tmp = f"{CACHE_FILE}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CACHE_FILE)
+        tmp = None
+    except Exception:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+
+
+def cache_clear(key: str) -> None:
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and key in data:
+            del data[key]
+            tmp = f"{CACHE_FILE}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, CACHE_FILE)
+    except Exception:
+        pass
+
+
+def _write_fade_gen(token: str) -> None:
+    tmp = None
+    try:
+        _ensure_cache_dir()
+        tmp = f"{FADE_GEN_FILE}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(token)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, FADE_GEN_FILE)
+        tmp = None
+    except Exception:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+
+
+def _fade_gen_current(token: str) -> bool:
+    if not token:
+        return True
+    try:
+        with open(FADE_GEN_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip() == token
+    except Exception:
+        return False
 
 
 def run_cmd(cmd: list[str], timeout: float = 2.0) -> tuple[int, str]:
@@ -131,14 +235,23 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
+    tmp = None
     try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        tmp = STATE_FILE + ".tmp"
+        _ensure_cache_dir()
+        tmp = f"{STATE_FILE}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
         os.replace(tmp, STATE_FILE)
-        diag("state_saved", keys=len(state), index=state.get("index"), station=state.get("station", "")[:60])
+        tmp = None
     except Exception as exc:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
         diag("state_save_error", err=type(exc).__name__)
 
 
@@ -150,8 +263,13 @@ def acquire_state_lock(wait: float = 0.0):
         attempts += 1
         handle = None
         try:
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            handle = open(LOCK_FILE, "w")
+            _ensure_cache_dir()
+            fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.chmod(LOCK_FILE, 0o600)
+            except Exception:
+                pass
+            handle = os.fdopen(fd, "r+")
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             if wait > 0:
                 diag("lock_acquired", wait=wait, waited_ms=int((time.time() - started) * 1000), attempts=attempts)
@@ -181,34 +299,77 @@ def release_state_lock(handle) -> None:
         pass
 
 
+_MPV_CONNS: dict[str, dict] = {}
+_MPV_REQ_ID = 0
+
+
+def _close_mpv_conn(target: str) -> None:
+    conn = _MPV_CONNS.pop(target, None)
+    if conn:
+        try:
+            conn["sock"].close()
+        except Exception:
+            pass
+
+
 def mpv_ipc(command: list, sock: str | None = None) -> dict | None:
+    global _MPV_REQ_ID
     target = sock or ACTIVE_SOCK
     name = str(command[0]) if command else ""
     if len(command) > 1 and name in ("get_property", "set_property"):
         name += ":" + str(command[1])
     if not os.path.exists(target):
+        _close_mpv_conn(target)
         diag("mpv_ipc_missing", cmd=name, sock=os.path.basename(target))
         return None
     started = time.time()
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        conn = _MPV_CONNS.get(target)
+        if conn is None:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.settimeout(1.0)
-            s.connect(target)
-            payload = (json.dumps({"command": command}) + "\n").encode("utf-8")
-            s.sendall(payload)
-            buf = b""
-            while b"\n" not in buf:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
-            line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace")
-            result = json.loads(line) if line else None
-        dur = time.time() - started
-        if dur >= 0.3:
-            diag("mpv_ipc_slow", cmd=name, dur_ms=int(dur * 1000), sock=os.path.basename(target))
-        return result
+            try:
+                s.connect(target)
+            except Exception:
+                s.close()
+                raise
+            conn = {"sock": s, "buf": b""}
+            _MPV_CONNS[target] = conn
+        s = conn["sock"]
+        _MPV_REQ_ID += 1
+        req_id = _MPV_REQ_ID
+        payload = (json.dumps({"command": command, "request_id": req_id}) + "\n").encode("utf-8")
+        s.sendall(payload)
+        deadline = time.time() + 1.0
+        while True:
+            buf = conn.get("buf", b"")
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                conn["buf"] = buf
+                if not line.strip():
+                    continue
+                msg = json.loads(line.decode("utf-8", errors="replace"))
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("request_id") == req_id:
+                    dur = time.time() - started
+                    if dur >= 0.3:
+                        diag("mpv_ipc_slow", cmd=name, dur_ms=int(dur * 1000), sock=os.path.basename(target))
+                    return msg
+                if "event" in msg:
+                    continue
+                if "error" in msg and msg.get("request_id") is None:
+                    return msg
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise TimeoutError("mpv ipc timeout")
+            s.settimeout(remaining)
+            chunk = s.recv(4096)
+            if not chunk:
+                raise ConnectionError("mpv ipc closed")
+            conn["buf"] += chunk
     except Exception as exc:
+        _close_mpv_conn(target)
         diag("mpv_ipc_error", cmd=name, err=type(exc).__name__,
              dur_ms=int((time.time() - started) * 1000), sock=os.path.basename(target))
         return None
@@ -317,7 +478,11 @@ def _flatpak_app_installed(app_id: str) -> bool:
         return False
 
 
-def system_eq_info() -> dict:
+def system_eq_info(force: bool = False) -> dict:
+    if not force:
+        ok, cached = cache_get("system_eq", 60.0)
+        if ok and isinstance(cached, dict):
+            return cached
     candidates = [
         ("Easy Effects", ["easyeffects"]),
         ("PulseEffects", ["pulseeffects"]),
@@ -326,25 +491,29 @@ def system_eq_info() -> dict:
     for name, cmd in candidates:
         path = shutil.which(cmd[0])
         if path:
-            return {
+            info = {
                 "available": True,
                 "name": name,
                 "cmd": [path],
                 "installHint": "",
             }
+            cache_set("system_eq", info)
+            return info
 
     # Flatpak fallback (only if native app not found)
     if _flatpak_app_installed("com.github.wwmm.easyeffects"):
         flatpak = shutil.which("flatpak")
         if flatpak:
-            return {
+            info = {
                 "available": True,
                 "name": "Easy Effects (Flatpak)",
                 "cmd": [flatpak, "run", "com.github.wwmm.easyeffects"],
                 "installHint": "",
             }
+            cache_set("system_eq", info)
+            return info
 
-    return {
+    info = {
         "available": False,
         "name": "Easy Effects",
         "cmd": [],
@@ -355,6 +524,25 @@ def system_eq_info() -> dict:
             "Также поддерживаются JamesDSP и PulseEffects."
         ),
     }
+    cache_set("system_eq", info)
+    return info
+
+
+def open_system_eq_action() -> str:
+    info = system_eq_info(force=True)
+    if not info["available"]:
+        return info.get("installHint") or "Системный эквалайзер не найден. Рекомендуется установить Easy Effects через менеджер пакетов или Flatpak (com.github.wwmm.easyeffects)."
+    try:
+        subprocess.Popen(
+            info["cmd"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return f"Открываю {info['name']}"
+    except Exception:
+        return f"Не удалось открыть {info['name']}"
 
 
 def other_sock() -> str:
@@ -399,8 +587,12 @@ def _parse_pactl_sinks(raw: str) -> dict[str, dict]:
     return sinks
 
 
-def _audio_output_state() -> tuple[dict | None, dict[str, dict]] | None:
+def _audio_output_state(force: bool = False) -> tuple[dict | None, dict[str, dict]] | None:
     """Возвращает (текущее активное устройство вывода, все sink'и) или None, если pactl недоступен."""
+    if not force:
+        ok, cached = cache_get("audio_output", 3.0)
+        if ok and isinstance(cached, list) and len(cached) == 2:
+            return cached[0], cached[1]
     rc, raw = run_cmd(["pactl", "list", "sinks"], timeout=1.5)
     if rc != 0:
         return None
@@ -418,11 +610,13 @@ def _audio_output_state() -> tuple[dict | None, dict[str, dict]] | None:
     if cur is None:
         return None, sinks
     port = str(cur.get("active_port", "") or "")
-    return {
+    result = ({
         "sink": str(cur.get("name", "") or ""),
         "port": port,
         "port_available": str((cur.get("ports") or {}).get(port, "unknown")),
-    }, sinks
+    }, sinks)
+    cache_set("audio_output", [result[0], result[1]])
+    return result
 
 
 def _audio_device_present(device: dict | None, sinks: dict[str, dict]) -> bool:
@@ -443,7 +637,7 @@ def _audio_device_present(device: dict | None, sinks: dict[str, dict]) -> bool:
 def remember_audio_output(state: dict) -> None:
     """Запоминает текущее активное устройство вывода при старте/возобновлении воспроизведения."""
     state.pop("audioLost", None)
-    info = _audio_output_state()
+    info = _audio_output_state(force=True)
     if info is None:
         return
     current, _sinks = info
@@ -479,7 +673,7 @@ def monitor_audio_output(state: dict) -> None:
             # Вернувшееся устройство ещё не стало устройством по умолчанию —
             # переключаем вывод на него, чтобы музыка продолжилась в наушниках.
             run_cmd(["pactl", "set-default-sink", lost_sink], timeout=1.0)
-            refreshed = _audio_output_state()
+            refreshed = _audio_output_state(force=True)
             if refreshed is not None:
                 current, sinks = refreshed
         state.pop("audioLost", None)
@@ -529,9 +723,14 @@ def monitor_audio_output(state: dict) -> None:
             save_state(state)
 
 
-def run_crossfade_worker(old_sock: str, new_sock: str, target_vol: int) -> None:
+def run_crossfade_worker(old_sock: str, new_sock: str, target_vol: int, fade_gen: str = "") -> None:
+    def current() -> bool:
+        return _fade_gen_current(fade_gen)
+
     # Wait up to 3.5s for new stream to start playing so there is zero silence gap
     for _ in range(44):
+        if not current():
+            return
         if mpv_prop("idle-active", True, sock=new_sock) is False:
             pos = mpv_prop("time-pos", 0.0, sock=new_sock)
             if pos is not None and float(pos) >= 0.0:
@@ -540,6 +739,8 @@ def run_crossfade_worker(old_sock: str, new_sock: str, target_vol: int) -> None:
 
     steps = 20
     for i in range(1, steps + 1):
+        if not current():
+            return
         t = i / steps
         smooth = t * t * (3.0 - 2.0 * t)
         v_new = int(round(target_vol * smooth))
@@ -548,6 +749,8 @@ def run_crossfade_worker(old_sock: str, new_sock: str, target_vol: int) -> None:
         mpv_ipc(["set_property", "volume", v_old], sock=old_sock)
         time.sleep(0.1)
 
+    if not current():
+        return
     mpv_ipc(["set_property", "volume", target_vol], sock=new_sock)
     mpv_ipc(["stop"], sock=old_sock)
 
@@ -648,13 +851,22 @@ def send_transition_feedback(token: str, state: dict, queue: list, prev_idx: int
 
 
 def get_uid(token: str, state: dict) -> str | None:
-    if state.get("uid") and state.get("uidToken") == hashlib.sha1(token.encode()).hexdigest()[:12]:
+    token_hash = hashlib.sha1(token.encode()).hexdigest()[:12]
+    if state.get("uid") and state.get("uidToken") == token_hash:
         return str(state["uid"])
+    if state.get("uidFailToken") == token_hash and time.time() - float(state.get("uidFailTs", 0) or 0) < 20.0:
+        return None
     acc = ym_request("/account/status", token)
     uid = str(acc.get("result", {}).get("account", {}).get("uid", "")) if isinstance(acc, dict) else ""
     if uid:
         state["uid"] = uid
-        state["uidToken"] = hashlib.sha1(token.encode()).hexdigest()[:12]
+        state["uidToken"] = token_hash
+        state.pop("uidFailTs", None)
+        state.pop("uidFailToken", None)
+        save_state(state)
+    else:
+        state["uidFailTs"] = time.time()
+        state["uidFailToken"] = token_hash
         save_state(state)
     return uid or None
 
@@ -688,34 +900,52 @@ def get_liked_ids(token: str, uid: str, state: dict, force: bool = False) -> set
     now = time.time()
     if not force and now - state.get("likesTs", 0) < 60 and isinstance(state.get("likedIds"), list):
         return set(state["likedIds"])
+    token_hash = hashlib.sha1(token.encode()).hexdigest()[:12]
+    if not force and state.get("likesFailToken") == token_hash and now - float(state.get("likesFailTs", 0) or 0) < 20.0:
+        return set(state.get("likedIds") or [])
     res = ym_request(f"/users/{uid}/likes/tracks", token)
-    liked = []
     if res:
+        liked = []
         for item in res.get("result", {}).get("library", {}).get("tracks", []):
             tid = str(item.get("id", ""))
             if tid:
                 liked.append(tid)
         state["likedIds"] = liked
         state["likesTs"] = now
+        state.pop("likesFailTs", None)
+        state.pop("likesFailToken", None)
         save_state(state)
-    return set(liked)
+        return set(liked)
+    state["likesFailTs"] = now
+    state["likesFailToken"] = token_hash
+    save_state(state)
+    return set(state.get("likedIds") or [])
 
 
 def get_disliked_ids(token: str, uid: str, state: dict, force: bool = False) -> set[str]:
     now = time.time()
     if not force and now - state.get("dislikesTs", 0) < 60 and isinstance(state.get("dislikedIds"), list):
         return set(state["dislikedIds"])
+    token_hash = hashlib.sha1(token.encode()).hexdigest()[:12]
+    if not force and state.get("dislikesFailToken") == token_hash and now - float(state.get("dislikesFailTs", 0) or 0) < 20.0:
+        return set(state.get("dislikedIds") or [])
     res = ym_request(f"/users/{uid}/dislikes/tracks", token)
-    disliked = []
     if res:
+        disliked = []
         for item in res.get("result", {}).get("library", {}).get("tracks", []):
             tid = str(item.get("id", ""))
             if tid:
                 disliked.append(tid)
         state["dislikedIds"] = disliked
         state["dislikesTs"] = now
+        state.pop("dislikesFailTs", None)
+        state.pop("dislikesFailToken", None)
         save_state(state)
-    return set(disliked)
+        return set(disliked)
+    state["dislikesFailTs"] = now
+    state["dislikesFailToken"] = token_hash
+    save_state(state)
+    return set(state.get("dislikedIds") or [])
 
 
 def get_track_mp3_url(token: str, track_id: str) -> str | None:
@@ -750,8 +980,13 @@ def fetch_user_collections(token: str, uid: str, state: dict, force: bool = Fals
     now = time.time()
     if not force and now - state.get("collectionsTs", 0) < 120 and isinstance(state.get("collections"), list):
         return state["collections"]
-    cols = [{"id": "likes", "title": "Мне нравится", "count": len(state.get("likedIds", [])), "ownerUid": uid, "revision": 0}]
     res = ym_request(f"/users/{uid}/playlists/list", token)
+    if not isinstance(res, dict) and isinstance(state.get("collections"), list) and state["collections"]:
+        # Не затираем кэш плейлистов при сетевой/API-ошибке — повторим позже.
+        state["collectionsTs"] = now
+        save_state(state)
+        return state["collections"]
+    cols = [{"id": "likes", "title": "Мне нравится", "count": len(state.get("likedIds", [])), "ownerUid": uid, "revision": 0}]
     if isinstance(res, dict):
         for pl in res.get("result", []) or []:
             item = _normalize_playlist_item(pl if isinstance(pl, dict) else {})
@@ -937,6 +1172,17 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
                 drop = len(queue) - 200
                 queue = queue[drop:]
                 new_idx -= drop
+                # Сдвигаем все сохранённые индексы, иначе история и feedback
+                # указывают на другие треки после обрезки начала очереди.
+                hist = [h - drop for h in (state.get("history") or []) if isinstance(h, int)]
+                state["history"] = [h for h in hist if h >= 0]
+                cur = state.get("index")
+                if isinstance(cur, int):
+                    state["index"] = max(0, cur - drop)
+                if prev_idx is not None:
+                    prev_idx -= drop
+                    if prev_idx < 0:
+                        prev_idx = None
             state["queue"] = queue
             idx = max(0, new_idx)
 
@@ -963,6 +1209,8 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
     target_vol = float(state.get("volume", 0.7))
     target_pct = int(round(target_vol * 100))
     old_playing = (mpv_prop("idle-active", True) is False) and (mpv_prop("pause", True) is False)
+    fade_gen = str(time.time_ns())
+    _write_fade_gen(fade_gen)
 
     if old_playing:
         old_sock = ACTIVE_SOCK
@@ -985,6 +1233,7 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
                     "--fade-old", old_sock,
                     "--fade-new", new_sock,
                     "--fade-vol", str(target_pct),
+                    "--fade-gen", fade_gen,
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1005,6 +1254,7 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
     state["index"] = idx
     state["wantPlay"] = True
     state["stopped"] = False
+    state.pop("advanceFailTs", None)
     state["currentTrack"] = track
     remember_audio_output(state)
 
@@ -1028,7 +1278,26 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
     return ""
 
 
-def find_mpris_service() -> tuple[str | None, dict]:
+def _mpris_metadata(svc: str) -> dict | None:
+    rc, meta_raw = run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Metadata"])
+    if rc != 0 or not meta_raw:
+        return None
+    meta = {}
+    for line in meta_raw.splitlines():
+        if ": " in line:
+            k, v = line.split(": ", 1)
+            meta[k.strip()] = v.strip()
+    return meta
+
+
+def find_mpris_service(force: bool = False) -> tuple[str | None, dict]:
+    if not force:
+        ok, cached_svc = cache_get("mpris_svc", 10.0)
+        if ok and isinstance(cached_svc, str) and cached_svc:
+            meta = _mpris_metadata(cached_svc)
+            if meta is not None:
+                return cached_svc, meta
+            cache_clear("mpris_svc")
     rc, services_raw = run_cmd(["qdbus6"])
     if rc != 0:
         return None, {}
@@ -1040,17 +1309,13 @@ def find_mpris_service() -> tuple[str | None, dict]:
         0 if "yandex" in s.lower() else (1 if "plasma-browser-integration" in s else 2)
     ))
     for svc in candidates:
-        rc_m, meta_raw = run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Metadata"])
-        if rc_m != 0 or not meta_raw:
+        meta = _mpris_metadata(svc)
+        if meta is None:
             continue
-        meta = {}
-        for line in meta_raw.splitlines():
-            if ": " in line:
-                k, v = line.split(": ", 1)
-                meta[k.strip()] = v.strip()
         url = meta.get("xesam:url", "")
         _, identity = run_cmd(["qdbus6", svc, MPRIS_PATH, "org.mpris.MediaPlayer2.Identity"])
         if "music.yandex." in url or "yandex" in identity.lower() or "yandex" in svc.lower():
+            cache_set("mpris_svc", svc)
             return svc, meta
     return None, {}
 
@@ -1148,6 +1413,7 @@ def advance_track(token: str, state: dict) -> str:
 
 
 def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_data: dict | None = None, allow_auto_advance: bool = True) -> dict:
+    global ACTIVE_SOCK
     track = state.get("currentTrack") or {}
     idle = mpv_prop("idle-active", True)
     eof = mpv_prop("eof-reached", False)
@@ -1168,6 +1434,7 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
                 fresh = load_state()
                 state.clear()
                 state.update(fresh)
+                ACTIVE_SOCK = MPV_SOCKS[int(state.get("activeSlot", 0) or 0) % 2]
                 track = state.get("currentTrack") or track
                 idle = mpv_prop("idle-active", True)
                 eof = mpv_prop("eof-reached", False)
@@ -1279,7 +1546,6 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
 
 
 def handle_standalone_action(action: str, value: str | None, token: str, download_dir: str, state: dict, extra_out: dict | None = None) -> str:
-    state.pop("advanceFailTs", None)
     station = state.get("station", "user:onyourwave")
 
     def refresh_collections(force: bool = True):
@@ -1536,6 +1802,8 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
     if action == "pause":
         mpv_ipc(["set_property", "pause", True])
         mpv_ipc(["stop"], sock=other_sock())
+        _write_fade_gen(str(time.time_ns()))
+        mpv_ipc(["set_property", "volume", int(round(float(state.get("volume", 0.7)) * 100))])
         state["wantPlay"] = False
         save_state(state)
         return ""
@@ -1550,6 +1818,8 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         if paused:
             remember_audio_output(state)
         else:
+            _write_fade_gen(str(time.time_ns()))
+            mpv_ipc(["set_property", "volume", int(round(float(state.get("volume", 0.7)) * 100))])
             state.pop("audioLost", None)
         save_state(state)
         return ""
@@ -1557,6 +1827,7 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
     if action == "stop":
         mpv_ipc(["stop"])
         mpv_ipc(["stop"], sock=other_sock())
+        _write_fade_gen(str(time.time_ns()))
         state["wantPlay"] = False
         state["stopped"] = True
         state.pop("audioLost", None)
@@ -1659,20 +1930,7 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         return "" if preset == "off" else f"Эквалайзер: {EQ_PRESETS[preset]['label']}"
 
     if action == "open_system_eq":
-        info = system_eq_info()
-        if info["available"]:
-            try:
-                subprocess.Popen(
-                    info["cmd"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                return f"Открываю {info['name']}"
-            except Exception:
-                return f"Не удалось открыть {info['name']}"
-        return info.get("installHint") or "Системный эквалайзер не найден. Рекомендуется установить Easy Effects через менеджер пакетов или Flatpak (com.github.wwmm.easyeffects)."
+        return open_system_eq_action()
 
     if action == "like":
         track = state.get("currentTrack") or {}
@@ -1762,10 +2020,11 @@ def main() -> None:
     parser.add_argument("--fade-old", default="")
     parser.add_argument("--fade-new", default="")
     parser.add_argument("--fade-vol", type=int, default=70)
+    parser.add_argument("--fade-gen", default="")
     args = parser.parse_args()
 
     if args.fade_old and args.fade_new:
-        run_crossfade_worker(args.fade_old, args.fade_new, args.fade_vol)
+        run_crossfade_worker(args.fade_old, args.fade_new, args.fade_vol, args.fade_gen)
         return
 
     token = args.token.strip()
@@ -1797,24 +2056,6 @@ def main() -> None:
             print(json.dumps({"ok": False}))
         return
 
-    if args.action == "open_system_eq":
-        info = system_eq_info()
-        if info["available"]:
-            try:
-                subprocess.Popen(
-                    info["cmd"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                print(json.dumps({"ok": True, "message": f"Открываю {info['name']}"}, ensure_ascii=False))
-            except Exception:
-                print(json.dumps({"ok": False, "message": f"Не удалось открыть {info['name']}"}, ensure_ascii=False))
-        else:
-            print(json.dumps({"ok": False, "message": info.get("installHint") or "Системный эквалайзер не найден. Рекомендуется установить Easy Effects через менеджер пакетов или Flatpak (com.github.wwmm.easyeffects)."}, ensure_ascii=False))
-        return
-
     state = load_state()
     global ACTIVE_SOCK
     ACTIVE_SOCK = MPV_SOCKS[int(state.get("activeSlot", 0) or 0) % 2]
@@ -1828,11 +2069,17 @@ def main() -> None:
         if args.action:
             lock = acquire_state_lock(5.0)
             if lock is None:
-                diag("action_without_lock", action=args.action)
+                diag("action_lock_timeout", action=args.action)
+                print(json.dumps(
+                    build_standalone_status(token, state, "Плеер занят, попробуйте ещё раз", {}, allow_auto_advance=False),
+                    ensure_ascii=False,
+                ))
+                return
             try:
                 fresh = load_state()
                 state.clear()
                 state.update(fresh)
+                ACTIVE_SOCK = MPV_SOCKS[int(state.get("activeSlot", 0) or 0) % 2]
                 msg = handle_standalone_action(args.action, args.value, token, args.download_dir, state, extra_out)
             finally:
                 release_state_lock(lock)
@@ -1841,6 +2088,8 @@ def main() -> None:
 
     svc, meta = find_mpris_service()
     mpris_msg = ""
+    if args.action == "open_system_eq":
+        mpris_msg = open_system_eq_action()
     if svc and args.action:
         if args.action == "play":
             run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Play"])
@@ -1878,11 +2127,12 @@ def main() -> None:
             "disliked": False,
             "eqPreset": eq_preset_id(state),
             "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
+            "station": "",
             "eqAvailable": False,
             "systemEqAvailable": bool(sys_eq["available"]),
             "systemEqName": sys_eq.get("name", "Easy Effects"),
             "systemEqHint": sys_eq.get("installHint", ""),
-            "message": "Укажите OAuth-токен в настройках для автономной работы" if args.action else "",
+            "message": mpris_msg or ("Укажите OAuth-токен в настройках для автономной работы" if args.action else ""),
         }, ensure_ascii=False))
         return
 
@@ -1904,6 +2154,7 @@ def main() -> None:
         "volume": float(vol_s or 1.0),
         "liked": False,
         "disliked": False,
+        "station": "",
         "eqPreset": eq_preset_id(state),
         "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
         "eqAvailable": False,
@@ -1917,11 +2168,12 @@ def main() -> None:
 
 if __name__ == "__main__":
     _started = time.time()
-    diag("invoke_start", argv=_diag_argv(sys.argv[1:]))
     try:
         main()
     except Exception as exc:
-        diag("invoke_crash", err=type(exc).__name__, msg=str(exc)[:200])
+        diag("invoke_crash", err=type(exc).__name__, msg=str(exc)[:200], argv=_diag_argv(sys.argv[1:]))
         raise
     finally:
-        diag("invoke_done", dur_ms=int((time.time() - _started) * 1000))
+        dur_ms = int((time.time() - _started) * 1000)
+        if dur_ms >= 1000:
+            diag("invoke_slow", dur_ms=dur_ms, argv=_diag_argv(sys.argv[1:]))
