@@ -11,8 +11,9 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, Qt, QUrl
-from PySide6.QtGui import QColor, QGuiApplication
+from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, Qt, QUrl, QPoint
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPixmap, QPolygon
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from PySide6.QtQml import QQmlApplicationEngine
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,6 +39,8 @@ DEFAULT_CONFIG = {
     "accentColor": "#fa2d48",
     "wheelApplyDelayMs": 1500,
     "sleepTimeoutMin": 40,
+    "frameless": False,
+    "alwaysOnTop": False,
 }
 
 MOODS = [
@@ -115,6 +118,10 @@ class Config(QObject):
                                  lambda self, v: self._set("wheelApplyDelayMs", int(v or 1500)), notify=changed)
     sleepTimeoutMin = Property(int, lambda self: self._data["sleepTimeoutMin"],
                                lambda self, v: self._set("sleepTimeoutMin", int(v or 40)), notify=changed)
+    frameless = Property(bool, lambda self: self._data["frameless"],
+                         lambda self, v: self._set("frameless", bool(v)), notify=changed)
+    alwaysOnTop = Property(bool, lambda self: self._data["alwaysOnTop"],
+                           lambda self, v: self._set("alwaysOnTop", bool(v)), notify=changed)
 
     @Slot()
     def save(self):
@@ -174,6 +181,8 @@ class BackendBridge(QObject):
     changed = Signal()
     statusReady = Signal(object)
     settingsRequested = Signal()
+    toggleWindowRequested = Signal()
+    quitRequested = Signal()
 
     moods = Property("QVariant", lambda self: MOODS, constant=True)
 
@@ -487,8 +496,41 @@ class BackendBridge(QObject):
             self._thread.join(timeout=1.0)
 
 
+def _create_tray_icon(app, bridge: BackendBridge):
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        return None
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#fa2d48"))
+    painter.drawRoundedRect(4, 4, 56, 56, 16, 16)
+    painter.setBrush(QColor("#ffffff"))
+    painter.drawPolygon(QPolygon([QPoint(25, 18), QPoint(25, 46), QPoint(47, 32)]))
+    painter.end()
+
+    tray = QSystemTrayIcon(QIcon(pm), app)
+    tray.setToolTip("Яндекс Музыка")
+    menu = QMenu()
+    act_toggle = menu.addAction("Показать / Скрыть")
+    act_toggle.triggered.connect(lambda checked=False: bridge.toggleWindowRequested.emit())
+    act_settings = menu.addAction("Настройки")
+    act_settings.triggered.connect(lambda checked=False: bridge.settingsRequested.emit())
+    menu.addSeparator()
+    act_quit = menu.addAction("Выход")
+    act_quit.triggered.connect(lambda checked=False: bridge.quitRequested.emit())
+    tray.setContextMenu(menu)
+    tray.activated.connect(
+        lambda reason: bridge.toggleWindowRequested.emit()
+        if reason == QSystemTrayIcon.ActivationReason.Trigger else None
+    )
+    tray.show()
+    return tray, menu
+
+
 def main() -> int:
-    app = QGuiApplication(sys.argv)
+    app = QApplication(sys.argv)
     app.setApplicationName("Яндекс Музыка")
     app.setOrganizationName("com.dbulia.yandexmusic")
 
@@ -504,6 +546,9 @@ def main() -> int:
     engine.load(QUrl.fromLocalFile(os.path.join(HERE, "qml", "Main.qml")))
     if not engine.rootObjects():
         return 1
+
+    tray_refs = _create_tray_icon(app, bridge)
+    _ = tray_refs  # держим ссылки живыми до выхода из main
 
     if not config.yandexToken.strip():
         QTimer.singleShot(500, bridge.settingsRequested.emit)

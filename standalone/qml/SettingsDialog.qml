@@ -25,6 +25,8 @@ QQC2.Dialog {
         accentField.text = String(ym.config.accentColor || "#fa2d48");
         wheelDelaySpin.value = Math.round(Number(ym.config.wheelApplyDelayMs) || 1500);
         sleepTimeoutSpin.value = Math.round(Number(ym.config.sleepTimeoutMin) || 40);
+        framelessCheck.checked = !!ym.config.frameless;
+        alwaysOnTopCheck.checked = !!ym.config.alwaysOnTop;
     }
 
     function extractToken(raw) {
@@ -53,6 +55,8 @@ QQC2.Dialog {
         ym.config.accentColor = accentField.text.trim() || "#fa2d48";
         ym.config.wheelApplyDelayMs = Math.round(wheelDelaySpin.value);
         ym.config.sleepTimeoutMin = Math.round(sleepTimeoutSpin.value);
+        ym.config.frameless = framelessCheck.checked;
+        ym.config.alwaysOnTop = alwaysOnTopCheck.checked;
         ym.config.save();
         dlg.close();
     }
@@ -116,6 +120,8 @@ QQC2.Dialog {
                 QQC2.CheckBox { id: showProgressCheck; text: "Показывать шкалу времени" }
                 QQC2.CheckBox { id: showVolumeCheck; text: "Показывать регулятор громкости" }
                 QQC2.CheckBox { id: autoScaleCheck; text: "Автоматический масштаб под размер окна" }
+                QQC2.CheckBox { id: framelessCheck; text: "Виджет без рамки окна (перетаскивание мышью по фону)" }
+                QQC2.CheckBox { id: alwaysOnTopCheck; text: "Поверх других окон" }
 
                 RowLayout {
                     spacing: 8

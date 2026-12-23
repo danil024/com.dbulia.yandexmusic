@@ -49,6 +49,7 @@ python3 standalone/main.py
 - Общий QML оболочки генерируется из `contents/ui/PlayerView.qml`: `python3 standalone/sync_qml.py`.
 - Настройки standalone хранятся в `platform_compat.config_dir()/settings.json` (Linux: `~/.config/com.dbulia.yandexmusic/settings.json`); токен вводится в диалоге настроек.
 - Plasma-плазмоид остаётся отдельной оболочкой и продолжает работать.
+- В настройках standalone можно включить режим без рамки (перетаскивание мышью по фону) и «Поверх других окон»; иконка в системном трее позволяет показать/скрыть окно, открыть настройки или выйти.
 - На Windows/macOS пока не реализованы нативный аудиомониторинг (WASAPI/CoreAudio), медиа-интеграция (SMTC/Now Playing) и бандлинг зависимостей — это следующие этапы.
 
 ## Настройка токена и режимы воспроизведения
