@@ -215,6 +215,30 @@ def _fade_gen_current(token: str) -> bool:
         return False
 
 
+_QDBUS_BIN: str | None = None
+
+
+def qdbus_bin() -> str | None:
+    global _QDBUS_BIN
+    if _QDBUS_BIN is None:
+        _QDBUS_BIN = shutil.which("qdbus6") or shutil.which("qdbus-qt6") or shutil.which("qdbus") or ""
+    return _QDBUS_BIN or None
+
+
+def _safe_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def run_cmd(cmd: list[str], timeout: float = 2.0) -> tuple[int, str]:
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -793,6 +817,12 @@ def ym_request(path: str, token: str, method: str = "GET", data: dict | None = N
     return result if isinstance(result, dict) else None
 
 
+def _api_error(res) -> bool:
+    if res is None or not isinstance(res, dict):
+        return True
+    return res.get("error") is not None
+
+
 def send_rotor_feedback(
     token: str,
     station: str,
@@ -825,7 +855,7 @@ def radio_started_from(state: dict) -> str:
     return f"mobile-radio-user-{uid}" if uid else "mobile-radio-user"
 
 
-def send_transition_feedback(token: str, state: dict, queue: list, prev_idx: int | None) -> None:
+def send_transition_feedback(token: str, state: dict, queue: list, prev_idx: int | None, force_finished: bool = False) -> None:
     if prev_idx is None or not (0 <= prev_idx < len(queue)):
         return
     if str(state.get("station", "")).startswith("collection:"):
@@ -839,14 +869,15 @@ def send_transition_feedback(token: str, state: dict, queue: list, prev_idx: int
         return
     played = float(mpv_prop("time-pos", 0.0) or 0.0)
     duration = float(mpv_prop("duration", 0.0) or (prev_track.get("durationMs", 0) / 1000.0))
-    finished = duration > 5.0 and played >= duration - 5.0
+    finished = bool(force_finished) or (duration > 5.0 and played >= duration - 5.0)
+    played_for_feedback = duration if (finished and played <= 0.01) else played
     send_rotor_feedback(
         token,
         rotor_station,
         "trackFinished" if finished else "skip",
         batch_id=batch_id,
         track_id=prev_track.get("id"),
-        total_played_seconds=played,
+        total_played_seconds=played_for_feedback,
     )
 
 
@@ -904,7 +935,7 @@ def get_liked_ids(token: str, uid: str, state: dict, force: bool = False) -> set
     if not force and state.get("likesFailToken") == token_hash and now - float(state.get("likesFailTs", 0) or 0) < 20.0:
         return set(state.get("likedIds") or [])
     res = ym_request(f"/users/{uid}/likes/tracks", token)
-    if res:
+    if not _api_error(res):
         liked = []
         for item in res.get("result", {}).get("library", {}).get("tracks", []):
             tid = str(item.get("id", ""))
@@ -930,7 +961,7 @@ def get_disliked_ids(token: str, uid: str, state: dict, force: bool = False) -> 
     if not force and state.get("dislikesFailToken") == token_hash and now - float(state.get("dislikesFailTs", 0) or 0) < 20.0:
         return set(state.get("dislikedIds") or [])
     res = ym_request(f"/users/{uid}/dislikes/tracks", token)
-    if res:
+    if not _api_error(res):
         disliked = []
         for item in res.get("result", {}).get("library", {}).get("tracks", []):
             tid = str(item.get("id", ""))
@@ -981,7 +1012,7 @@ def fetch_user_collections(token: str, uid: str, state: dict, force: bool = Fals
     if not force and now - state.get("collectionsTs", 0) < 120 and isinstance(state.get("collections"), list):
         return state["collections"]
     res = ym_request(f"/users/{uid}/playlists/list", token)
-    if not isinstance(res, dict) and isinstance(state.get("collections"), list) and state["collections"]:
+    if _api_error(res) and isinstance(state.get("collections"), list) and state["collections"]:
         # Не затираем кэш плейлистов при сетевой/API-ошибке — повторим позже.
         state["collectionsTs"] = now
         save_state(state)
@@ -1109,20 +1140,10 @@ def fetch_station_tracks(
         if not tid or tid in seen_ids:
             continue
         seen_ids.add(tid)
-        artists = ", ".join(a.get("name", "") for a in t.get("artists", []) if a.get("name"))
-        albums = t.get("albums") or []
-        album = albums[0].get("title", "") if albums else ""
-        cover = t.get("coverUri", "")
-        art_url = f"https://{cover.replace('%%', '400x400')}" if cover else ""
-        tracks.append({
-            "id": tid,
-            "title": t.get("title", "Без названия"),
-            "artist": artists or "Яндекс Музыка",
-            "album": album,
-            "artUrl": art_url,
-            "durationMs": int(t.get("durationMs", 0) or 0),
-            "batchId": batch_id,
-        })
+        track = _track_from_api(t if isinstance(t, dict) else {})
+        if track:
+            track["batchId"] = batch_id
+            tracks.append(track)
     return tracks, batch_id, target_station
 
 
@@ -1136,7 +1157,7 @@ def _collect_fresh_tracks(tracks: list[dict], existing: set[str]) -> list[dict]:
     return fresh
 
 
-def play_track_at(token: str, state: dict, idx: int, record_history: bool = True) -> str:
+def play_track_at(token: str, state: dict, idx: int, record_history: bool = True, finished_hint: bool = False) -> str:
     queue = state.get("queue", [])
     if not queue:
         return "Очередь пуста"
@@ -1198,7 +1219,7 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
     is_collection = str(state.get("station", "")).startswith("collection:")
     rotor_station = str(state.get("rotorStation") or "")
     if prev_idx is not None and prev_idx != idx:
-        send_transition_feedback(token, state, state["queue"], prev_idx)
+        send_transition_feedback(token, state, state["queue"], prev_idx, force_finished=finished_hint)
 
     if record_history and prev_idx is not None and prev_idx != idx and 0 <= prev_idx < len(state["queue"]):
         hist = state.get("history", [])
@@ -1279,7 +1300,10 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
 
 
 def _mpris_metadata(svc: str) -> dict | None:
-    rc, meta_raw = run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Metadata"])
+    qdbus = qdbus_bin()
+    if not qdbus:
+        return None
+    rc, meta_raw = run_cmd([qdbus, svc, MPRIS_PATH, f"{PLAYER_IFACE}.Metadata"])
     if rc != 0 or not meta_raw:
         return None
     meta = {}
@@ -1298,7 +1322,10 @@ def find_mpris_service(force: bool = False) -> tuple[str | None, dict]:
             if meta is not None:
                 return cached_svc, meta
             cache_clear("mpris_svc")
-    rc, services_raw = run_cmd(["qdbus6"])
+    qdbus = qdbus_bin()
+    if not qdbus:
+        return None, {}
+    rc, services_raw = run_cmd([qdbus])
     if rc != 0:
         return None, {}
     candidates = [
@@ -1313,14 +1340,14 @@ def find_mpris_service(force: bool = False) -> tuple[str | None, dict]:
         if meta is None:
             continue
         url = meta.get("xesam:url", "")
-        _, identity = run_cmd(["qdbus6", svc, MPRIS_PATH, "org.mpris.MediaPlayer2.Identity"])
+        _, identity = run_cmd([qdbus, svc, MPRIS_PATH, "org.mpris.MediaPlayer2.Identity"])
         if "music.yandex." in url or "yandex" in identity.lower() or "yandex" in svc.lower():
             cache_set("mpris_svc", svc)
             return svc, meta
     return None, {}
 
 
-def advance_track(token: str, state: dict) -> str:
+def advance_track(token: str, state: dict, finished_hint: bool = False) -> str:
     queue = state.get("queue", [])
     if not queue:
         return "Очередь пуста"
@@ -1344,7 +1371,7 @@ def advance_track(token: str, state: dict) -> str:
 
     def try_play(idx: int) -> str:
         state.pop("advanceFailTs", None)
-        err = play_track_at(token, state, idx)
+        err = play_track_at(token, state, idx, finished_hint=finished_hint)
         if not err:
             state.pop("advanceFailTs", None)
             return ""
@@ -1412,6 +1439,37 @@ def advance_track(token: str, state: dict) -> str:
     return fail(last_err or "Не удалось продолжить воспроизведение")
 
 
+def _base_status(state: dict, sys_eq: dict, *, mode: str, active: bool, has_token: bool, status: str,
+                 title: str = "", artist: str = "", album: str = "", art_url: str = "",
+                 length_us: int = 0, position_us: int = 0, volume: float = 0.7,
+                 liked: bool = False, disliked: bool = False, eq_available: bool = False,
+                 message: str = "") -> dict:
+    return {
+        "mode": mode,
+        "active": active,
+        "hasToken": has_token,
+        "status": status,
+        "station": state.get("station", "user:onyourwave") if has_token else "",
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "artUrl": art_url,
+        "lengthUs": length_us,
+        "positionUs": position_us,
+        "volume": max(0.0, min(1.0, volume)),
+        "liked": liked,
+        "disliked": disliked,
+        "playMode": state.get("playMode", "sequential"),
+        "eqPreset": eq_preset_id(state),
+        "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
+        "eqAvailable": eq_available,
+        "systemEqAvailable": bool(sys_eq["available"]),
+        "systemEqName": sys_eq.get("name", "Easy Effects"),
+        "systemEqHint": sys_eq.get("installHint", ""),
+        "message": message,
+    }
+
+
 def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_data: dict | None = None, allow_auto_advance: bool = True) -> dict:
     global ACTIVE_SOCK
     track = state.get("currentTrack") or {}
@@ -1452,7 +1510,7 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
                 idle = mpv_prop("idle-active", True)
                 if not seeking and not in_seek_guard and not in_fade_guard and not in_advance_cooldown and state.get("wantPlay") and not state.get("stopped") and not state.get("audioLost") and (idle is True or eof is True or near_end) and state.get("queue"):
                     old_idx = state.get("index")
-                    err = advance_track(token, state)
+                    err = advance_track(token, state, finished_hint=bool(eof or near_end))
                     diag("auto_advance", old_index=old_idx, new_index=state.get("index"),
                          idle=idle, eof=eof, near_end=near_end, err=(err or "")[:120])
                     if err and not extra_msg:
@@ -1514,32 +1572,16 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
     recent = recent[:10]
 
     sys_eq = system_eq_info()
-    res_dict = {
-        "mode": "standalone",
-        "active": True,
-        "hasToken": True,
-        "status": status,
-        "station": state.get("station", "user:onyourwave"),
-        "title": track.get("title", ""),
-        "artist": track.get("artist", ""),
-        "album": track.get("album", ""),
-        "artUrl": track.get("artUrl", ""),
-        "lengthUs": int(float(dur_sec) * 1_000_000),
-        "positionUs": int(float(pos_sec) * 1_000_000),
-        "volume": max(0.0, min(1.0, vol)),
-        "liked": liked,
-        "disliked": disliked,
-        "playMode": state.get("playMode", "sequential"),
-        "eqPreset": eq_preset_id(state),
-        "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
-        "eqAvailable": True,
-        "systemEqAvailable": bool(sys_eq["available"]),
-        "systemEqName": sys_eq.get("name", "Easy Effects"),
-        "systemEqHint": sys_eq.get("installHint", ""),
-        "collections": collections,
-        "recentArtists": recent,
-        "message": extra_msg,
-    }
+    res_dict = _base_status(
+        state, sys_eq,
+        mode="standalone", active=True, has_token=True, status=status,
+        title=track.get("title", ""), artist=track.get("artist", ""),
+        album=track.get("album", ""), art_url=track.get("artUrl", ""),
+        length_us=int(float(dur_sec) * 1_000_000), position_us=int(float(pos_sec) * 1_000_000),
+        volume=vol, liked=liked, disliked=disliked, eq_available=True, message=extra_msg,
+    )
+    res_dict["collections"] = collections
+    res_dict["recentArtists"] = recent
     if extra_data:
         res_dict.update(extra_data)
     return res_dict
@@ -1599,7 +1641,7 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         if not title:
             return "Введите название плейлиста"
         res = ym_request(f"/users/{uid}/playlists/create", token, method="POST", data={"title": title, "visibility": "private"})
-        if not isinstance(res, dict):
+        if _api_error(res):
             return "Не удалось создать плейлист"
         refresh_collections(force=True)
         return f"Плейлист создан: {title}"
@@ -1617,7 +1659,7 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         if not new_title:
             return "Введите новое название"
         res = ym_request(f"/users/{uid}/playlists/{urllib.parse.quote(kind)}/name", token, method="POST", data={"value": new_title})
-        if not isinstance(res, dict):
+        if _api_error(res):
             return "Не удалось переименовать плейлист"
         refresh_collections(force=True)
         if str(state.get("previewColId")) == kind:
@@ -1668,7 +1710,7 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
             method="POST",
             data={"kind": kind, "revision": revision, "diff": diff},
         )
-        if not isinstance(res, dict):
+        if _api_error(res):
             return "Не удалось добавить трек в плейлист"
         refresh_collections(force=True)
         if str(state.get("previewColId")) == kind:
@@ -1697,7 +1739,7 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
             method="POST",
             data={"kind": kind, "revision": revision, "diff": diff},
         )
-        if not isinstance(res, dict):
+        if _api_error(res):
             return "Не удалось удалить трек из плейлиста"
         refresh_collections(force=True)
         open_collection(kind)
@@ -1942,20 +1984,24 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         disliked_ids = get_disliked_ids(token, uid, state)
         if tid in liked_ids:
             res = ym_request(f"/users/{uid}/likes/tracks/remove", token, method="POST", data={"track-ids": tid})
+            if _api_error(res):
+                return "Не удалось убрать из «Мне нравится»"
             liked_ids.discard(tid)
             msg = "Удалено из «Мне нравится»"
         else:
             res = ym_request(f"/users/{uid}/likes/tracks/add-multiple", token, method="POST", data={"track-ids": tid})
+            if _api_error(res):
+                return "Не удалось добавить в «Мне нравится»"
             liked_ids.add(tid)
             msg = "Добавлено в «Мне нравится»"
             # Сервер при лайке сам снимает «Не рекомендовать».
             disliked_ids.discard(tid)
         state["likedIds"] = list(liked_ids)
         state["likesTs"] = time.time()
+        state.pop("likesFailTs", None)
+        state.pop("likesFailToken", None)
         state["dislikedIds"] = list(disliked_ids)
         state["dislikesTs"] = time.time()
-        if res is None:
-            msg += " (ошибка API)"
         save_state(state)
         return msg
 
@@ -1968,10 +2014,14 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
         disliked_ids = get_disliked_ids(token, uid, state, force=True)
         if tid in disliked_ids:
             res = ym_request(f"/users/{uid}/dislikes/tracks/remove", token, method="POST", data={"track-ids": tid})
+            if _api_error(res):
+                return "Не удалось отменить «Не рекомендовать»"
             disliked_ids.discard(tid)
             msg = "Отменено «Не рекомендовать»"
         else:
             res = ym_request(f"/users/{uid}/dislikes/tracks/add-multiple", token, method="POST", data={"track-ids": tid})
+            if _api_error(res):
+                return "Не удалось добавить в «Не рекомендовать»"
             disliked_ids.add(tid)
             msg = "Трек больше не будет рекомендоваться"
             # Сервер при «Не рекомендовать» сам снимает лайк.
@@ -1979,10 +2029,12 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
             liked_ids.discard(tid)
             state["likedIds"] = list(liked_ids)
             state["likesTs"] = time.time()
+            state.pop("likesFailTs", None)
+            state.pop("likesFailToken", None)
         state["dislikedIds"] = list(disliked_ids)
         state["dislikesTs"] = time.time()
-        if res is None:
-            msg += " (ошибка API)"
+        state.pop("dislikesFailTs", None)
+        state.pop("dislikesFailToken", None)
         save_state(state)
         # Сразу пропускаем текущий трек, чтобы он больше не звучал в этой волне.
         adv_err = advance_track(token, state)
@@ -2090,80 +2142,61 @@ def main() -> None:
     mpris_msg = ""
     if args.action == "open_system_eq":
         mpris_msg = open_system_eq_action()
+    qdbus = qdbus_bin() or "qdbus6"
     if svc and args.action:
         if args.action == "play":
-            run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Play"])
+            run_cmd([qdbus, svc, MPRIS_PATH, f"{PLAYER_IFACE}.Play"])
         elif args.action == "pause":
-            run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Pause"])
+            run_cmd([qdbus, svc, MPRIS_PATH, f"{PLAYER_IFACE}.Pause"])
         elif args.action == "stop":
-            run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Stop"])
+            run_cmd([qdbus, svc, MPRIS_PATH, f"{PLAYER_IFACE}.Stop"])
         elif args.action == "next":
-            run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Next"])
+            run_cmd([qdbus, svc, MPRIS_PATH, f"{PLAYER_IFACE}.Next"])
         elif args.action == "previous":
-            run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Previous"])
+            run_cmd([qdbus, svc, MPRIS_PATH, f"{PLAYER_IFACE}.Previous"])
         elif args.action == "station":
-            run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Next"])
+            run_cmd([qdbus, svc, MPRIS_PATH, f"{PLAYER_IFACE}.Next"])
             mpris_msg = "Трек переключён (для точного выбора волны нужен OAuth-токен)"
         elif args.action == "volume" and args.value is not None:
-            run_cmd(["gdbus", "call", "--session", "--dest", svc, "--object-path", MPRIS_PATH,
-                     "--method", "org.freedesktop.DBus.Properties.Set", PLAYER_IFACE, "Volume", f"<double {float(args.value):.4f}>"])
+            try:
+                vol_val = max(0.0, min(1.0, float(args.value)))
+            except (TypeError, ValueError):
+                vol_val = None
+            if vol_val is not None:
+                gdbus = shutil.which("gdbus")
+                if gdbus:
+                    run_cmd([gdbus, "call", "--session", "--dest", svc, "--object-path", MPRIS_PATH,
+                             "--method", "org.freedesktop.DBus.Properties.Set", PLAYER_IFACE, "Volume", f"<double {vol_val:.4f}>"])
 
     if not svc:
         track = state.get("currentTrack") or {}
         sys_eq = system_eq_info()
-        print(json.dumps({
-            "mode": "none",
-            "active": False,
-            "hasToken": False,
-            "status": "Stopped",
-            "title": track.get("title", ""),
-            "artist": track.get("artist", ""),
-            "album": track.get("album", ""),
-            "artUrl": "",
-            "lengthUs": 0,
-            "positionUs": 0,
-            "volume": 0.7,
-            "liked": False,
-            "disliked": False,
-            "eqPreset": eq_preset_id(state),
-            "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
-            "station": "",
-            "eqAvailable": False,
-            "systemEqAvailable": bool(sys_eq["available"]),
-            "systemEqName": sys_eq.get("name", "Easy Effects"),
-            "systemEqHint": sys_eq.get("installHint", ""),
-            "message": mpris_msg or ("Укажите OAuth-токен в настройках для автономной работы" if args.action else ""),
-        }, ensure_ascii=False))
+        print(json.dumps(_base_status(
+            state, sys_eq,
+            mode="none", active=False, has_token=False, status="Stopped",
+            title=track.get("title", ""), artist=track.get("artist", ""), album=track.get("album", ""),
+            volume=0.7, eq_available=False,
+            message=mpris_msg or ("Укажите OAuth-токен в настройках для автономной работы" if args.action else ""),
+        ), ensure_ascii=False))
         return
 
-    rc_s, status = run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.PlaybackStatus"])
-    _, pos_s = run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Position"])
-    _, vol_s = run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Volume"])
+    rc_s, status = run_cmd([qdbus, svc, MPRIS_PATH, f"{PLAYER_IFACE}.PlaybackStatus"])
+    _, pos_s = run_cmd([qdbus, svc, MPRIS_PATH, f"{PLAYER_IFACE}.Position"])
+    _, vol_s = run_cmd([qdbus, svc, MPRIS_PATH, f"{PLAYER_IFACE}.Volume"])
     sys_eq = system_eq_info()
-    print(json.dumps({
-        "mode": "mpris",
-        "active": True,
-        "hasToken": False,
-        "status": status if rc_s == 0 else "Stopped",
-        "title": meta.get("xesam:title", "") or "Без названия",
-        "artist": meta.get("xesam:artist", "") or "Яндекс Музыка",
-        "album": meta.get("xesam:album", ""),
-        "artUrl": meta.get("mpris:artUrl", ""),
-        "lengthUs": int(meta.get("mpris:length", "0") or 0),
-        "positionUs": int(pos_s or 0),
-        "volume": float(vol_s or 1.0),
-        "liked": False,
-        "disliked": False,
-        "station": "",
-        "eqPreset": eq_preset_id(state),
-        "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
-        "eqAvailable": False,
-        "systemEqAvailable": bool(sys_eq["available"]),
-        "systemEqName": sys_eq.get("name", "Easy Effects"),
-        "systemEqHint": sys_eq.get("installHint", ""),
-        "recentArtists": (state.get("recentArtists") or [])[:10],
-        "message": mpris_msg,
-    }, ensure_ascii=False))
+    mpris_status = _base_status(
+        state, sys_eq,
+        mode="mpris", active=True, has_token=False,
+        status=status if rc_s == 0 else "Stopped",
+        title=meta.get("xesam:title", "") or "Без названия",
+        artist=meta.get("xesam:artist", "") or "Яндекс Музыка",
+        album=meta.get("xesam:album", ""), art_url=meta.get("mpris:artUrl", ""),
+        length_us=_safe_int(meta.get("mpris:length", "0") or 0),
+        position_us=_safe_int(pos_s), volume=_safe_float(vol_s, 1.0),
+        eq_available=False, message=mpris_msg,
+    )
+    mpris_status["recentArtists"] = (state.get("recentArtists") or [])[:10]
+    print(json.dumps(mpris_status, ensure_ascii=False))
 
 
 if __name__ == "__main__":

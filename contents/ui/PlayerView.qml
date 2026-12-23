@@ -517,6 +517,10 @@ Item {
         }
         return Kirigami.Theme.highlightColor;
     }
+    // Тёмная «пилюля» не зависит от светлой/тёмной темы Plasma — свои токены.
+    readonly property color pillText: "#ffffff"
+    readonly property color pillSubText: "#b0b0b8"
+    readonly property color pillHover: "#20ffffff"
     readonly property color menuBg: Qt.rgba(Kirigami.Theme.backgroundColor.r, Kirigami.Theme.backgroundColor.g, Kirigami.Theme.backgroundColor.b, 0.96)
     readonly property color menuBgAlt: Qt.rgba(Kirigami.Theme.alternateBackgroundColor.r, Kirigami.Theme.alternateBackgroundColor.g, Kirigami.Theme.alternateBackgroundColor.b, 0.92)
     readonly property color menuText: Kirigami.Theme.textColor
@@ -1386,7 +1390,7 @@ Item {
                     onClicked: fullRep.toggleMute()
                     background: Rectangle {
                         radius: width / 2
-                        color: (volBtnHover.hovered || volPopup.opened) ? fullRep.menuHover : "transparent"
+                        color: (volBtnHover.hovered || volPopup.opened) ? fullRep.pillHover : "transparent"
                     }
 
                     HoverHandler {
@@ -1801,19 +1805,19 @@ Item {
                         background: Rectangle {
                             radius: height / 2
                             color: navChip.chipActive
-                                ? Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, navChip.hovered ? 0.16 : 0.12)
-                                : (navChip.hovered ? Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.08) : Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.05))
+                                ? Qt.rgba(1, 1, 1, navChip.hovered ? 0.16 : 0.12)
+                                : (navChip.hovered ? Qt.rgba(1, 1, 1, 0.08) : Qt.rgba(1, 1, 1, 0.05))
                             border.width: 1
                             border.color: navChip.chipActive
-                                ? Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.18)
-                                : Qt.rgba(fullRep.menuText.r, fullRep.menuText.g, fullRep.menuText.b, 0.10)
+                                ? Qt.rgba(1, 1, 1, 0.18)
+                                : Qt.rgba(1, 1, 1, 0.10)
                         }
                         contentItem: QQC2.Label {
                             id: navLbl
                             text: navChip.modelData.label
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
-                            color: navChip.chipActive ? fullRep.menuText : fullRep.menuSubText
+                            color: navChip.chipActive ? fullRep.pillText : fullRep.pillSubText
                             font.family: fullRep.fontFamily
                             font.weight: navChip.chipActive ? Font.DemiBold : Font.Medium
                             font.pixelSize: fullRep.fontCalloutPx
