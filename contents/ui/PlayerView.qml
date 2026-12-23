@@ -597,6 +597,14 @@ Item {
         }
     }
 
+    function toggleEqPopup() {
+        if (eqPopup.opened) {
+            eqPopup.close();
+        } else {
+            eqPopup.open();
+        }
+    }
+
     // Timers for wheel selection (apply after pause)
     Timer {
         id: sleepInactivityTimer
@@ -1161,6 +1169,151 @@ Item {
                             ctx.moveTo(ox + s * 0.14, oy + s * 0.88);
                             ctx.lineTo(ox + s * 0.86, oy + s * 0.88);
                             ctx.stroke();
+                        }
+                    }
+                }
+
+                // Equalizer button + popup (hybrid: mpv presets + system EQ)
+                QQC2.ToolButton {
+                    id: eqBtn
+                    visible: fullRep.rootItem.hasToken || fullRep.rootItem.systemEqAvailable || fullRep.rootItem.eqAvailable
+                    implicitWidth: Math.round(Kirigami.Units.gridUnit * 1.7 * fullRep.uiScale)
+                    implicitHeight: implicitWidth
+                    padding: 0
+                    onClicked: fullRep.toggleEqPopup()
+                    QQC2.ToolTip.visible: hovered
+                    QQC2.ToolTip.text: fullRep.rootItem.eqAvailable ? "Эквалайзер" : "Эквалайзер (системный)"
+                    background: Rectangle {
+                        radius: width / 2
+                        color: (parent.hovered || eqPopup.opened) ? "#20ffffff" : "transparent"
+                    }
+                    contentItem: Canvas {
+                        property string preset: fullRep.rootItem.eqPreset
+                        property bool available: fullRep.rootItem.eqAvailable
+                        onPresetChanged: requestPaint()
+                        onAvailableChanged: requestPaint()
+                        onWidthChanged: requestPaint()
+                        onPaint: {
+                            var ctx = getContext("2d");
+                            ctx.clearRect(0, 0, width, height);
+                            var active = available && preset !== "off";
+                            ctx.strokeStyle = active ? fullRep.accentColor : (available ? "#d8d8de" : "#88888e");
+                            ctx.lineWidth = Math.max(1.4, width * 0.07);
+                            ctx.lineCap = "round";
+                            var bars = [0.35, 0.75, 0.5, 0.9, 0.45];
+                            var gap = width / (bars.length + 1);
+                            for (var i = 0; i < bars.length; i++) {
+                                var x = gap * (i + 1);
+                                var h = height * 0.55 * bars[i];
+                                var my = height / 2;
+                                ctx.beginPath();
+                                ctx.moveTo(x, my - h / 2);
+                                ctx.lineTo(x, my + h / 2);
+                                ctx.stroke();
+                            }
+                        }
+                    }
+
+                    QQC2.Popup {
+                        id: eqPopup
+                        parent: eqBtn
+                        property real desiredX: Math.round((eqBtn.width - width) / 2)
+                        property real desiredY: -height - Math.round(10 * fullRep.uiScale)
+                        property point fittedPos: fullRep.popupFittedPos(eqBtn, desiredX, desiredY,
+                                                                          eqBtn.height + Math.round(10 * fullRep.uiScale),
+                                                                          width, height)
+                        x: fittedPos.x
+                        y: fittedPos.y
+                        width: fullRep.popupFitWidth(eqBtn, Math.round(210 * fullRep.popupScale))
+                        padding: Math.round(8 * fullRep.uiScale)
+                        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutsideParent
+
+                        background: Rectangle {
+                            radius: Math.round(16 * fullRep.uiScale)
+                            color: fullRep.menuBg
+                            border.width: 1
+                            border.color: fullRep.menuBorder
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.margins: 1
+                                radius: Math.max(0, parent.radius - 1)
+                                color: "transparent"
+                                border.width: 1
+                                border.color: Qt.rgba(1, 1, 1, 0.06)
+                            }
+                        }
+
+                        contentItem: ColumnLayout {
+                            spacing: Math.round(4 * fullRep.uiScale)
+
+                            QQC2.Label {
+                                text: "Эквалайзер"
+                                color: fullRep.menuText
+                                font.weight: Font.DemiBold
+                                font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.9 * fullRep.uiScale))
+                            }
+
+                            QQC2.Label {
+                                visible: !fullRep.rootItem.eqAvailable
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                                text: "Встроенные пресеты работают в режиме токена (mpv)."
+                                color: fullRep.menuSubText
+                                font.pixelSize: Math.max(9, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.75 * fullRep.uiScale))
+                            }
+
+                            Repeater {
+                                model: fullRep.rootItem.eqPresets
+                                delegate: QQC2.Button {
+                                    required property var modelData
+                                    required property int index
+                                    Layout.fillWidth: true
+                                    enabled: fullRep.rootItem.eqAvailable
+                                    flat: true
+                                    text: (fullRep.rootItem.eqPreset === modelData.id ? "✓  " : "   ") + modelData.label
+                                    onClicked: {
+                                        fullRep.rootItem.eqPreset = modelData.id;
+                                        fullRep.rootItem.sendAction("set_eq", modelData.id);
+                                    }
+                                    contentItem: QQC2.Label {
+                                        text: parent.text
+                                        color: fullRep.rootItem.eqAvailable ? fullRep.menuText : fullRep.menuSubText
+                                        font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.82 * fullRep.uiScale))
+                                        verticalAlignment: Text.AlignVCenter
+                                        elide: Text.ElideRight
+                                    }
+                                    background: Rectangle {
+                                        radius: Math.round(8 * fullRep.uiScale)
+                                        color: parent.hovered && fullRep.rootItem.eqAvailable ? fullRep.menuHover : "transparent"
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.topMargin: Math.round(2 * fullRep.uiScale)
+                                Layout.bottomMargin: Math.round(2 * fullRep.uiScale)
+                                height: 1
+                                color: fullRep.menuBorder
+                            }
+
+                            QQC2.Button {
+                                Layout.fillWidth: true
+                                flat: true
+                                text: fullRep.rootItem.systemEqAvailable ? "Системный эквалайзер (Easy Effects)" : "Системный эквалайзер (не установлен)"
+                                onClicked: fullRep.rootItem.sendAction("open_system_eq")
+                                contentItem: QQC2.Label {
+                                    text: parent.text
+                                    color: fullRep.menuText
+                                    font.pixelSize: Math.max(10, Math.round(Kirigami.Theme.smallFont.pixelSize * 0.8 * fullRep.uiScale))
+                                    verticalAlignment: Text.AlignVCenter
+                                    elide: Text.ElideRight
+                                }
+                                background: Rectangle {
+                                    radius: Math.round(8 * fullRep.uiScale)
+                                    color: parent.hovered ? fullRep.menuHover : "transparent"
+                                }
+                            }
                         }
                     }
                 }

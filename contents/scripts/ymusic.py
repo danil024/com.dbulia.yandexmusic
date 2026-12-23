@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -30,6 +31,18 @@ YM_API = "https://api.music.yandex.net"
 
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
 PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
+
+# Эквалайзер (superequalizer, 18 полос): значения в dB
+EQ_PRESETS = {
+    "off": {"label": "Выключен", "bands": None},
+    "bass": {"label": "Больше баса", "bands": [5.0, 4.5, 3.5, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    "pop": {"label": "Поп", "bands": [-1.0, 1.0, 3.0, 4.0, 3.0, 0.0, -1.0, -1.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0, 0.0, -1.0, -1.0, -1.0]},
+    "rock": {"label": "Рок", "bands": [4.0, 3.0, 2.0, 0.5, -1.0, -1.0, 0.5, 2.0, 3.0, 3.5, 3.5, 3.0, 2.0, 1.0, 0.5, 0.0, 0.0, 0.0]},
+    "voice": {"label": "Голос", "bands": [-2.0, -2.0, -1.5, -1.0, 0.0, 1.5, 3.0, 4.0, 4.0, 3.5, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -2.5, -3.0]},
+    "soft": {"label": "Мягко", "bands": [2.0, 1.5, 1.0, 0.5, 0.0, 0.0, -0.5, -1.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 1.5, 1.0, 0.5, 0.0]},
+}
+EQ_PRESET_ORDER = ["off", "bass", "pop", "rock", "voice", "soft"]
+EQ_FILTER_LABEL = "@ym_eq"
 
 MOOD_ENERGY_MAP = {
     "user:onyourwave": "all",
@@ -183,7 +196,7 @@ def mpv_ipc(command: list, sock: str | None = None) -> dict | None:
         return None
 
 
-def ensure_mpv(initial_vol: float = 0.7, sock: str | None = None) -> bool:
+def ensure_mpv(initial_vol: float = 0.7, sock: str | None = None, eq_preset: str = "off") -> bool:
     target = sock or ACTIVE_SOCK
     if mpv_ipc(["get_property", "pid"], sock=target) is not None:
         return True
@@ -193,16 +206,17 @@ def ensure_mpv(initial_vol: float = 0.7, sock: str | None = None) -> bool:
     except Exception:
         pass
     try:
+        cmd = [
+            "mpv",
+            "--no-video",
+            "--idle=yes",
+            "--really-quiet",
+            "--audio-display=no",
+            f"--volume={int(round(initial_vol * 100))}",
+            f"--input-ipc-server={target}",
+        ]
         subprocess.Popen(
-            [
-                "mpv",
-                "--no-video",
-                "--idle=yes",
-                "--really-quiet",
-                "--audio-display=no",
-                f"--volume={int(round(initial_vol * 100))}",
-                f"--input-ipc-server={target}",
-            ],
+            cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
@@ -211,6 +225,7 @@ def ensure_mpv(initial_vol: float = 0.7, sock: str | None = None) -> bool:
         for _ in range(25):
             time.sleep(0.08)
             if mpv_ipc(["get_property", "pid"], sock=target) is not None:
+                apply_eq_to_sock(eq_preset, sock=target)
                 return True
     except Exception:
         pass
@@ -222,6 +237,52 @@ def mpv_prop(name: str, default=None, sock: str | None = None):
     if res and res.get("error") == "success":
         return res.get("data", default)
     return default
+
+
+def eq_preset_id(state: dict) -> str:
+    pid = str(state.get("eqPreset", "off") or "off")
+    return pid if pid in EQ_PRESETS else "off"
+
+
+def eq_filter_for_preset(preset_id: str) -> str | None:
+    preset = EQ_PRESETS.get(preset_id) or EQ_PRESETS["off"]
+    bands = preset.get("bands")
+    if not bands:
+        return None
+    parts = [f"{i + 1}b={float(v):g}" for i, v in enumerate(bands)]
+    return f"{EQ_FILTER_LABEL}:superequalizer=" + ":".join(parts)
+
+
+def eq_af_arg(preset_id: str) -> str | None:
+    filt = eq_filter_for_preset(preset_id)
+    return filt if filt else None
+
+
+def apply_eq_to_sock(preset_id: str, sock: str | None = None) -> bool:
+    target = sock or ACTIVE_SOCK
+    filt = eq_filter_for_preset(preset_id)
+    mpv_ipc(["af", "remove", EQ_FILTER_LABEL], sock=target)
+    if not filt:
+        return True
+    res = mpv_ipc(["af", "add", filt], sock=target)
+    ok = bool(res and res.get("error") == "success")
+    if not ok:
+        diag("eq_apply_error", preset=preset_id, sock=os.path.basename(target), err=(res or {}).get("error"))
+    return ok
+
+
+def apply_eq_to_all(state: dict) -> None:
+    pid = eq_preset_id(state)
+    for sock in MPV_SOCKS:
+        if mpv_ipc(["get_property", "pid"], sock=sock) is not None:
+            apply_eq_to_sock(pid, sock=sock)
+
+
+def system_eq_info() -> dict:
+    path = shutil.which("easyeffects")
+    if path:
+        return {"available": True, "name": "Easy Effects", "cmd": [path]}
+    return {"available": False, "name": "Easy Effects", "cmd": []}
 
 
 def other_sock() -> str:
@@ -812,7 +873,8 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
     if not stream_url:
         return "Не удалось получить поток трека"
 
-    if not ensure_mpv(state.get("volume", 0.7)):
+    preset = eq_preset_id(state)
+    if not ensure_mpv(state.get("volume", 0.7), eq_preset=preset):
         return "Не удалось запустить mpv"
 
     is_collection = str(state.get("station", "")).startswith("collection:")
@@ -834,8 +896,9 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
         old_sock = ACTIVE_SOCK
         new_slot = 1 - int(state.get("activeSlot", 0) or 0)
         new_sock = MPV_SOCKS[new_slot]
-        if not ensure_mpv(0.0, sock=new_sock):
+        if not ensure_mpv(0.0, sock=new_sock, eq_preset=preset):
             return "Не удалось запустить mpv"
+        apply_eq_to_sock(preset, sock=new_sock)
         mpv_ipc(["set_property", "volume", 0], sock=new_sock)
         mpv_ipc(["loadfile", stream_url, "replace"], sock=new_sock)
         mpv_ipc(["set_property", "pause", False], sock=new_sock)
@@ -860,8 +923,9 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
             mpv_ipc(["set_property", "volume", target_pct], sock=new_sock)
             mpv_ipc(["stop"], sock=old_sock)
     else:
-        if not ensure_mpv(target_vol):
+        if not ensure_mpv(target_vol, eq_preset=preset):
             return "Не удалось запустить mpv"
+        apply_eq_to_sock(preset, sock=ACTIVE_SOCK)
         mpv_ipc(["set_property", "volume", target_pct])
         mpv_ipc(["loadfile", stream_url, "replace"])
         mpv_ipc(["set_property", "pause", False])
@@ -1095,6 +1159,7 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
             recent.append({"name": aname, "artUrl": qt.get("artUrl", "")})
     recent = recent[:10]
 
+    sys_eq = system_eq_info()
     res_dict = {
         "mode": "standalone",
         "active": True,
@@ -1111,6 +1176,11 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
         "liked": liked,
         "disliked": disliked,
         "playMode": state.get("playMode", "sequential"),
+        "eqPreset": eq_preset_id(state),
+        "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
+        "eqAvailable": True,
+        "systemEqAvailable": bool(sys_eq["available"]),
+        "systemEqName": sys_eq["name"],
         "collections": collections,
         "recentArtists": recent,
         "message": extra_msg,
@@ -1488,6 +1558,31 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
             pass
         return ""
 
+    if action == "set_eq":
+        preset = str(value or "off")
+        if preset not in EQ_PRESETS:
+            return "Неизвестный пресет эквалайзера"
+        state["eqPreset"] = preset
+        save_state(state)
+        apply_eq_to_all(state)
+        return "" if preset == "off" else f"Эквалайзер: {EQ_PRESETS[preset]['label']}"
+
+    if action == "open_system_eq":
+        info = system_eq_info()
+        if info["available"]:
+            try:
+                subprocess.Popen(
+                    info["cmd"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return "Открываю Easy Effects"
+            except Exception:
+                return "Не удалось открыть Easy Effects"
+        return "Easy Effects не установлен (системный эквалайзер для PipeWire)"
+
     if action == "like":
         track = state.get("currentTrack") or {}
         tid = track.get("id")
@@ -1611,6 +1706,24 @@ def main() -> None:
             print(json.dumps({"ok": False}))
         return
 
+    if args.action == "open_system_eq":
+        info = system_eq_info()
+        if info["available"]:
+            try:
+                subprocess.Popen(
+                    info["cmd"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                print(json.dumps({"ok": True, "message": "Открываю Easy Effects"}, ensure_ascii=False))
+            except Exception:
+                print(json.dumps({"ok": False, "message": "Не удалось открыть Easy Effects"}, ensure_ascii=False))
+        else:
+            print(json.dumps({"ok": False, "message": "Easy Effects не установлен (системный эквалайзер для PipeWire)"}, ensure_ascii=False))
+        return
+
     state = load_state()
     global ACTIVE_SOCK
     ACTIVE_SOCK = MPV_SOCKS[int(state.get("activeSlot", 0) or 0) % 2]
@@ -1657,6 +1770,7 @@ def main() -> None:
 
     if not svc:
         track = state.get("currentTrack") or {}
+        sys_eq = system_eq_info()
         print(json.dumps({
             "mode": "none",
             "active": False,
@@ -1671,6 +1785,11 @@ def main() -> None:
             "volume": 0.7,
             "liked": False,
             "disliked": False,
+            "eqPreset": eq_preset_id(state),
+            "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
+            "eqAvailable": False,
+            "systemEqAvailable": bool(sys_eq["available"]),
+            "systemEqName": sys_eq["name"],
             "message": "Укажите OAuth-токен в настройках для автономной работы" if args.action else "",
         }, ensure_ascii=False))
         return
@@ -1678,6 +1797,7 @@ def main() -> None:
     rc_s, status = run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.PlaybackStatus"])
     _, pos_s = run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Position"])
     _, vol_s = run_cmd(["qdbus6", svc, MPRIS_PATH, f"{PLAYER_IFACE}.Volume"])
+    sys_eq = system_eq_info()
     print(json.dumps({
         "mode": "mpris",
         "active": True,
@@ -1692,6 +1812,11 @@ def main() -> None:
         "volume": float(vol_s or 1.0),
         "liked": False,
         "disliked": False,
+        "eqPreset": eq_preset_id(state),
+        "eqPresets": [{"id": pid, "label": EQ_PRESETS[pid]["label"]} for pid in EQ_PRESET_ORDER],
+        "eqAvailable": False,
+        "systemEqAvailable": bool(sys_eq["available"]),
+        "systemEqName": sys_eq["name"],
         "recentArtists": (state.get("recentArtists") or [])[:10],
         "message": mpris_msg,
     }, ensure_ascii=False))

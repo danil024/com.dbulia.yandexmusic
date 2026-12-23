@@ -144,6 +144,18 @@ PlasmoidItem {
                     if (parsed.playMode) {
                         root.playMode = parsed.playMode;
                     }
+                    if (parsed.eqPreset !== undefined) {
+                        root.eqPreset = parsed.eqPreset || "off";
+                    }
+                    if (parsed.eqPresets !== undefined) {
+                        root.eqPresets = parsed.eqPresets;
+                    }
+                    if (parsed.eqAvailable !== undefined) {
+                        root.eqAvailable = !!parsed.eqAvailable;
+                    }
+                    if (parsed.systemEqAvailable !== undefined) {
+                        root.systemEqAvailable = !!parsed.systemEqAvailable;
+                    }
                     if (parsed.recentArtists !== undefined) {
                         root.recentArtists = parsed.recentArtists;
                     }
