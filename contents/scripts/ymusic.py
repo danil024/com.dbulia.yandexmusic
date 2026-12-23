@@ -23,6 +23,9 @@ DIAG_MAX_BYTES = 512 * 1024
 DIAG_MAX_LINES = 2000
 CACHE_FILE = os.path.join(CACHE_DIR, "cache.json")
 FADE_GEN_FILE = os.path.join(CACHE_DIR, "fade.gen")
+DAEMON_LOCK_FILE = os.path.join(CACHE_DIR, "daemon.lock")
+DAEMON_TICK_INTERVAL = 1.0
+DAEMON_IDLE_EXIT = 1800.0
 ADVANCE_RETRY_COOLDOWN = 20.0  # пауза после неудачного перехода, чтобы не крутить волну каждые 2 с
 MPV_SOCKS = [
     f"/tmp/ymusic_mpv_{os.getuid()}_0.sock",
@@ -1470,13 +1473,15 @@ def _base_status(state: dict, sys_eq: dict, *, mode: str, active: bool, has_toke
     }
 
 
-def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_data: dict | None = None, allow_auto_advance: bool = True) -> dict:
-    global ACTIVE_SOCK
+def auto_advance_tick(token: str, state: dict) -> str:
+    """Мониторит аудиоустройство и выполняет автопереход. Возвращает текст ошибки или ''."""
+    monitor_audio_output(state)
+    if not (state.get("wantPlay") and not state.get("stopped")):
+        return ""
     track = state.get("currentTrack") or {}
     idle = mpv_prop("idle-active", True)
     eof = mpv_prop("eof-reached", False)
     seeking = mpv_prop("seeking", False)
-    paused = mpv_prop("pause", True)
     pos_sec = mpv_prop("time-pos", 0.0) or 0.0
     dur_sec = mpv_prop("duration", 0.0) or (track.get("durationMs", 0) / 1000.0)
     now = time.time()
@@ -1484,7 +1489,33 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
     in_fade_guard = (now - float(state.get("crossfadeGuardTs", 0) or 0)) < 5.0
     in_advance_cooldown = (now - float(state.get("advanceFailTs", 0) or 0)) < ADVANCE_RETRY_COOLDOWN
     near_end = (dur_sec > 10.0) and (pos_sec > 0.0) and ((float(dur_sec) - float(pos_sec)) <= 3.2)
+    if seeking or in_seek_guard or in_fade_guard or in_advance_cooldown or state.get("audioLost"):
+        return ""
+    if not (idle is True or eof is True or near_end) or not state.get("queue"):
+        return ""
+    old_idx = state.get("index")
+    err = advance_track(token, state, finished_hint=bool(eof or near_end))
+    diag("auto_advance", old_index=old_idx, new_index=state.get("index"),
+         idle=idle, eof=eof, near_end=near_end, err=(err or "")[:120])
+    # Защита: если mpv не запускает воспроизведение несколько раз подряд,
+    # не перебираем всю очередь за секунды, а останавливаемся с понятным сообщением.
+    if mpv_prop("idle-active", True) is True:
+        streak = int(state.get("idleAdvanceStreak", 0) or 0) + 1
+        state["idleAdvanceStreak"] = streak
+        if streak >= 3 and not err:
+            err = "Не удалось запустить воспроизведение (проверьте аудиоустройство и эквалайзер)"
+            state["wantPlay"] = False
+            state["stopped"] = True
+            state.pop("idleAdvanceStreak", None)
+            diag("idle_advance_stop", streak=streak, index=state.get("index"))
+        save_state(state)
+    else:
+        state.pop("idleAdvanceStreak", None)
+    return err or ""
 
+
+def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_data: dict | None = None, allow_auto_advance: bool = True) -> dict:
+    global ACTIVE_SOCK
     if allow_auto_advance:
         lock = acquire_state_lock()
         if lock is not None:
@@ -1493,50 +1524,19 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
                 state.clear()
                 state.update(fresh)
                 ACTIVE_SOCK = MPV_SOCKS[int(state.get("activeSlot", 0) or 0) % 2]
-                track = state.get("currentTrack") or track
-                idle = mpv_prop("idle-active", True)
-                eof = mpv_prop("eof-reached", False)
-                seeking = mpv_prop("seeking", False)
-                paused = mpv_prop("pause", True)
-                pos_sec = mpv_prop("time-pos", 0.0) or 0.0
-                dur_sec = mpv_prop("duration", 0.0) or (track.get("durationMs", 0) / 1000.0)
-                now = time.time()
-                in_seek_guard = (now - float(state.get("seekGuardTs", 0) or 0)) < 3.0
-                in_fade_guard = (now - float(state.get("crossfadeGuardTs", 0) or 0)) < 5.0
-                in_advance_cooldown = (now - float(state.get("advanceFailTs", 0) or 0)) < ADVANCE_RETRY_COOLDOWN
-                near_end = (dur_sec > 10.0) and (pos_sec > 0.0) and ((float(dur_sec) - float(pos_sec)) <= 3.2)
-                monitor_audio_output(state)
-                paused = mpv_prop("pause", True)
-                idle = mpv_prop("idle-active", True)
-                if not seeking and not in_seek_guard and not in_fade_guard and not in_advance_cooldown and state.get("wantPlay") and not state.get("stopped") and not state.get("audioLost") and (idle is True or eof is True or near_end) and state.get("queue"):
-                    old_idx = state.get("index")
-                    err = advance_track(token, state, finished_hint=bool(eof or near_end))
-                    diag("auto_advance", old_index=old_idx, new_index=state.get("index"),
-                         idle=idle, eof=eof, near_end=near_end, err=(err or "")[:120])
-                    if err and not extra_msg:
-                        extra_msg = err
-                    track = state.get("currentTrack") or track
-                    idle = mpv_prop("idle-active", True)
-                    paused = mpv_prop("pause", True)
-                    pos_sec = mpv_prop("time-pos", 0.0) or 0.0
-                    dur_sec = mpv_prop("duration", 0.0) or (track.get("durationMs", 0) / 1000.0)
-                    # Защита: если mpv не запускает воспроизведение несколько раз подряд,
-                    # не перебираем всю очередь за секунды, а останавливаемся с понятным сообщением.
-                    if idle is True:
-                        streak = int(state.get("idleAdvanceStreak", 0) or 0) + 1
-                        state["idleAdvanceStreak"] = streak
-                        if streak >= 3 and not err:
-                            err = "Не удалось запустить воспроизведение (проверьте аудиоустройство и эквалайзер)"
-                            state["wantPlay"] = False
-                            state["stopped"] = True
-                            state.pop("idleAdvanceStreak", None)
-                            extra_msg = err
-                            diag("idle_advance_stop", streak=streak, index=state.get("index"))
-                        save_state(state)
-                    else:
-                        state.pop("idleAdvanceStreak", None)
+                tick_msg = auto_advance_tick(token, state)
+                if tick_msg and not extra_msg:
+                    extra_msg = tick_msg
             finally:
                 release_state_lock(lock)
+
+    track = state.get("currentTrack") or {}
+    idle = mpv_prop("idle-active", True)
+    paused = mpv_prop("pause", True)
+    pos_sec = mpv_prop("time-pos", 0.0) or 0.0
+    dur_sec = mpv_prop("duration", 0.0) or (track.get("durationMs", 0) / 1000.0)
+    vol_pct = mpv_prop("volume", None)
+    vol = (float(vol_pct) / 100.0) if vol_pct is not None else float(state.get("volume", 0.7))
 
     if state.get("stopped") or not track:
         status = "Stopped"
@@ -1546,11 +1546,6 @@ def build_standalone_status(token: str, state: dict, extra_msg: str = "", extra_
         status = "Paused"
     else:
         status = "Stopped"
-
-    pos_sec = mpv_prop("time-pos", 0.0) or 0.0
-    dur_sec = mpv_prop("duration", 0.0) or (track.get("durationMs", 0) / 1000.0)
-    vol_pct = mpv_prop("volume", None)
-    vol = (float(vol_pct) / 100.0) if vol_pct is not None else float(state.get("volume", 0.7))
 
     uid = get_uid(token, state)
     liked = False
@@ -2063,6 +2058,243 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
     return ""
 
 
+def daemon_socket_path() -> str:
+    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    if not os.path.isdir(base) or not os.access(base, os.W_OK):
+        base = "/tmp"
+    return os.path.join(base, f"ymusicd_{os.getuid()}.sock")
+
+
+def _daemon_connect(timeout: float = 0.4):
+    path = daemon_socket_path()
+    if not os.path.exists(path):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(path)
+        return s
+    except Exception:
+        try:
+            s.close()
+        except Exception:
+            pass
+        return None
+
+
+def _start_daemon() -> None:
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--daemon"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception as exc:
+        diag("daemon_spawn_error", err=type(exc).__name__)
+
+
+def daemon_call(request: dict, timeout: float = 10.0) -> tuple[bool, dict | None]:
+    """Возвращает (запрос_был_отправлен, ответ)."""
+    s = _daemon_connect(0.4)
+    if s is None:
+        _start_daemon()
+        for _ in range(30):
+            time.sleep(0.05)
+            s = _daemon_connect(0.4)
+            if s is not None:
+                break
+        if s is None:
+            return False, None
+    try:
+        s.settimeout(timeout)
+        s.sendall((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
+    except Exception as exc:
+        diag("daemon_client_error", action=request.get("action", ""), err=type(exc).__name__)
+        try:
+            s.close()
+        except Exception:
+            pass
+        return False, None
+    try:
+        buf = b""
+        deadline = time.time() + timeout
+        while b"\n" not in buf:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise TimeoutError("daemon response timeout")
+            s.settimeout(remaining)
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace")
+        if not line.strip():
+            return True, None
+        data = json.loads(line)
+        return True, data if isinstance(data, dict) else None
+    except Exception as exc:
+        diag("daemon_client_error", action=request.get("action", ""), err=type(exc).__name__)
+        return True, None
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def run_daemon() -> None:
+    global ACTIVE_SOCK
+    daemon_lock = None
+    try:
+        _ensure_cache_dir()
+        fd = os.open(DAEMON_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+        daemon_lock = os.fdopen(fd, "r+")
+        try:
+            os.chmod(DAEMON_LOCK_FILE, 0o600)
+        except Exception:
+            pass
+        fcntl.flock(daemon_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        diag("daemon_lock_busy")
+        if daemon_lock is not None:
+            try:
+                daemon_lock.close()
+            except Exception:
+                pass
+        return
+
+    path = daemon_socket_path()
+    try:
+        if os.path.exists(path):
+            os.unlink(path)
+    except Exception:
+        pass
+    server = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        server.listen(8)
+        server.settimeout(0.5)
+    except Exception as exc:
+        if server is not None:
+            try:
+                server.close()
+            except Exception:
+                pass
+        diag("daemon_start_error", err=type(exc).__name__)
+        try:
+            daemon_lock.close()
+        except Exception:
+            pass
+        return
+
+    lock = acquire_state_lock(2.0)
+    try:
+        state = load_state()
+    finally:
+        release_state_lock(lock)
+    ACTIVE_SOCK = MPV_SOCKS[int(state.get("activeSlot", 0) or 0) % 2]
+    token = ""
+    pending_msg = ""
+    last_tick = 0.0
+    last_request = time.time()
+    diag("daemon_started", pid=os.getpid())
+    try:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                conn = None
+            except Exception:
+                break
+            if conn is not None:
+                req = None
+                try:
+                    conn.settimeout(2.0)
+                    buf = b""
+                    while b"\n" not in buf and len(buf) < 65536:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace")
+                    req = json.loads(line) if line.strip() else None
+                except Exception:
+                    req = None
+                if isinstance(req, dict):
+                    if req.get("action") == "__shutdown__":
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        break
+                    req_token = str(req.get("token") or "").strip()
+                    if req_token:
+                        token = req_token
+                    action = str(req.get("action") or "")
+                    value = req.get("value")
+                    download_dir = str(req.get("download_dir") or "~/Music/YandexMusic")
+                    extra_out = {}
+                    msg = ""
+                    resp = None
+                    if token:
+                        try:
+                            if action:
+                                msg = handle_standalone_action(action, value, token, download_dir, state, extra_out)
+                            if not msg and pending_msg:
+                                msg = pending_msg
+                                pending_msg = ""
+                            resp = build_standalone_status(token, state, msg, extra_out, allow_auto_advance=False)
+                        except Exception as exc:
+                            diag("daemon_action_error", action=action, err=type(exc).__name__, msg=str(exc)[:200])
+                            try:
+                                resp = build_standalone_status(token, state, "Ошибка действия", {}, allow_auto_advance=False)
+                            except Exception:
+                                resp = None
+                    if resp is not None:
+                        try:
+                            conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                        except Exception:
+                            pass
+                    last_request = time.time()
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            now = time.time()
+            if token and now - last_tick >= DAEMON_TICK_INTERVAL:
+                last_tick = now
+                try:
+                    tick_err = auto_advance_tick(token, state)
+                    if tick_err and not pending_msg:
+                        pending_msg = tick_err
+                except Exception as exc:
+                    diag("daemon_tick_error", err=type(exc).__name__)
+            if now - last_request > DAEMON_IDLE_EXIT and not state.get("wantPlay"):
+                break
+    finally:
+        try:
+            server.close()
+        except Exception:
+            pass
+        try:
+            os.unlink(path)
+        except Exception:
+            pass
+        try:
+            daemon_lock.close()
+        except Exception:
+            pass
+        diag("daemon_stopped")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--action", default="")
@@ -2073,7 +2305,12 @@ def main() -> None:
     parser.add_argument("--fade-new", default="")
     parser.add_argument("--fade-vol", type=int, default=70)
     parser.add_argument("--fade-gen", default="")
+    parser.add_argument("--daemon", action="store_true")
     args = parser.parse_args()
+
+    if args.daemon:
+        run_daemon()
+        return
 
     if args.fade_old and args.fade_new:
         run_crossfade_worker(args.fade_old, args.fade_new, args.fade_vol, args.fade_gen)
@@ -2107,6 +2344,22 @@ def main() -> None:
         except Exception:
             print(json.dumps({"ok": False}))
         return
+
+    if token:
+        handled, resp = daemon_call(
+            {"token": token, "action": args.action, "value": args.value, "download_dir": args.download_dir},
+            timeout=30.0 if args.action else 10.0,
+        )
+        if handled and resp is not None:
+            print(json.dumps(resp, ensure_ascii=False))
+            return
+        if handled and resp is None and args.action:
+            state = load_state()
+            print(json.dumps(
+                build_standalone_status(token, state, "Плеер не отвечает, попробуйте ещё раз", {}, allow_auto_advance=False),
+                ensure_ascii=False,
+            ))
+            return
 
     state = load_state()
     global ACTIVE_SOCK
