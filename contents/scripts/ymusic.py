@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -15,7 +14,16 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-CACHE_DIR = os.path.expanduser("~/.cache/com.dbulia.yandexmusic")
+try:
+    import platform_compat as pc
+except ImportError:
+    import importlib.util
+    _pc_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_compat.py")
+    _pc_spec = importlib.util.spec_from_file_location("platform_compat", _pc_path)
+    pc = importlib.util.module_from_spec(_pc_spec)
+    _pc_spec.loader.exec_module(pc)
+
+CACHE_DIR = pc.cache_dir()
 STATE_FILE = os.path.join(CACHE_DIR, "state.json")
 LOCK_FILE = os.path.join(CACHE_DIR, "state.lock")
 DIAG_FILE = os.path.join(CACHE_DIR, "diagnostics.log")
@@ -28,8 +36,8 @@ DAEMON_TICK_INTERVAL = 1.0
 DAEMON_IDLE_EXIT = 1800.0
 ADVANCE_RETRY_COOLDOWN = 20.0  # пауза после неудачного перехода, чтобы не крутить волну каждые 2 с
 MPV_SOCKS = [
-    f"/tmp/ymusic_mpv_{os.getuid()}_0.sock",
-    f"/tmp/ymusic_mpv_{os.getuid()}_1.sock",
+    pc.mpv_socket_path(0),
+    pc.mpv_socket_path(1),
 ]
 ACTIVE_SOCK = MPV_SOCKS[0]
 YM_API = "https://api.music.yandex.net"
@@ -78,10 +86,7 @@ MOOD_ENERGY_MAP = {
 
 def _ensure_cache_dir() -> None:
     os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(CACHE_DIR, 0o700)
-    except Exception:
-        pass
+    pc.chmod_safe(CACHE_DIR, 0o700)
 
 
 def diag(event: str, **fields) -> None:
@@ -92,12 +97,9 @@ def diag(event: str, **fields) -> None:
         line = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
         _ensure_cache_dir()
         fd = os.open(DIAG_FILE, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            os.chmod(DIAG_FILE, 0o600)
-        except Exception:
-            pass
+        pc.chmod_safe(DIAG_FILE, 0o600)
         with os.fdopen(fd, "r+", encoding="utf-8") as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            pc.lock_file(f, blocking=True)
             try:
                 f.seek(0, os.SEEK_END)
                 f.write(line)
@@ -111,7 +113,7 @@ def diag(event: str, **fields) -> None:
                     f.writelines(kept)
                     f.flush()
             finally:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                pc.unlock_file(f)
     except Exception:
         pass
 
@@ -164,7 +166,7 @@ def cache_set(key: str, value) -> None:
         tmp = f"{CACHE_FILE}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
-        os.chmod(tmp, 0o600)
+        pc.chmod_safe(tmp, 0o600)
         os.replace(tmp, CACHE_FILE)
         tmp = None
     except Exception:
@@ -184,7 +186,7 @@ def cache_clear(key: str) -> None:
             tmp = f"{CACHE_FILE}.{os.getpid()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
-            os.chmod(tmp, 0o600)
+            pc.chmod_safe(tmp, 0o600)
             os.replace(tmp, CACHE_FILE)
     except Exception:
         pass
@@ -197,7 +199,7 @@ def _write_fade_gen(token: str) -> None:
         tmp = f"{FADE_GEN_FILE}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(token)
-        os.chmod(tmp, 0o600)
+        pc.chmod_safe(tmp, 0o600)
         os.replace(tmp, FADE_GEN_FILE)
         tmp = None
     except Exception:
@@ -243,11 +245,7 @@ def _safe_float(value, default: float = 0.0) -> float:
 
 
 def run_cmd(cmd: list[str], timeout: float = 2.0) -> tuple[int, str]:
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return res.returncode, res.stdout.strip()
-    except Exception:
-        return 1, ""
+    return pc.run_cmd_text(cmd, timeout=timeout)
 
 
 def load_state() -> dict:
@@ -270,7 +268,7 @@ def save_state(state: dict) -> None:
             json.dump(state, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
+        pc.chmod_safe(tmp, 0o600)
         os.replace(tmp, STATE_FILE)
         tmp = None
     except Exception as exc:
@@ -292,12 +290,10 @@ def acquire_state_lock(wait: float = 0.0):
         try:
             _ensure_cache_dir()
             fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                os.chmod(LOCK_FILE, 0o600)
-            except Exception:
-                pass
+            pc.chmod_safe(LOCK_FILE, 0o600)
             handle = os.fdopen(fd, "r+")
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not pc.lock_file(handle, blocking=False):
+                raise OSError("state lock busy")
             if wait > 0:
                 diag("lock_acquired", wait=wait, waited_ms=int((time.time() - started) * 1000), attempts=attempts)
             return handle
@@ -316,10 +312,7 @@ def acquire_state_lock(wait: float = 0.0):
 def release_state_lock(handle) -> None:
     if handle is None:
         return
-    try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    except Exception:
-        pass
+    pc.unlock_file(handle)
     try:
         handle.close()
     except Exception:
@@ -411,9 +404,13 @@ def ensure_mpv(initial_vol: float = 0.7, sock: str | None = None, eq_preset: str
             os.unlink(target)
     except Exception:
         pass
+    mpv_exe = pc.find_mpv()
+    if not mpv_exe:
+        diag("mpv_missing")
+        return False
     try:
         cmd = [
-            "mpv",
+            mpv_exe,
             "--no-video",
             "--idle=yes",
             "--really-quiet",
@@ -421,13 +418,7 @@ def ensure_mpv(initial_vol: float = 0.7, sock: str | None = None, eq_preset: str
             f"--volume={int(round(initial_vol * 100))}",
             f"--input-ipc-server={target}",
         ]
-        subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        subprocess.Popen(cmd, **pc.detached_popen_kwargs())
         for _ in range(25):
             time.sleep(0.08)
             if mpv_ipc(["get_property", "pid"], sock=target) is not None:
@@ -510,25 +501,20 @@ def system_eq_info(force: bool = False) -> dict:
         ok, cached = cache_get("system_eq", 60.0)
         if ok and isinstance(cached, dict):
             return cached
-    candidates = [
-        ("Easy Effects", ["easyeffects"]),
-        ("PulseEffects", ["pulseeffects"]),
-        ("JamesDSP", ["jamesdsp"]),
-    ]
+    candidates, hint = pc.system_eq_candidates()
     for name, cmd in candidates:
-        path = shutil.which(cmd[0])
-        if path:
+        if cmd:
             info = {
                 "available": True,
                 "name": name,
-                "cmd": [path],
+                "cmd": cmd,
                 "installHint": "",
             }
             cache_set("system_eq", info)
             return info
 
-    # Flatpak fallback (only if native app not found)
-    if _flatpak_app_installed("com.github.wwmm.easyeffects"):
+    # Flatpak fallback (Linux, only if native app not found)
+    if pc.IS_LINUX and _flatpak_app_installed("com.github.wwmm.easyeffects"):
         flatpak = shutil.which("flatpak")
         if flatpak:
             info = {
@@ -540,16 +526,12 @@ def system_eq_info(force: bool = False) -> dict:
             cache_set("system_eq", info)
             return info
 
+    fallback_name = "Easy Effects" if pc.IS_LINUX else ("Equalizer APO" if pc.IS_WINDOWS else "eqMac")
     info = {
         "available": False,
-        "name": "Easy Effects",
+        "name": fallback_name,
         "cmd": [],
-        "installHint": (
-            "Системный эквалайзер не найден. Рекомендуется Easy Effects (для PipeWire). "
-            "Установите Easy Effects через менеджер пакетов вашего дистрибутива или как Flatpak "
-            "(com.github.wwmm.easyeffects), затем откройте этот пункт снова. "
-            "Также поддерживаются JamesDSP и PulseEffects."
-        ),
+        "installHint": hint,
     }
     cache_set("system_eq", info)
     return info
@@ -558,15 +540,9 @@ def system_eq_info(force: bool = False) -> dict:
 def open_system_eq_action() -> str:
     info = system_eq_info(force=True)
     if not info["available"]:
-        return info.get("installHint") or "Системный эквалайзер не найден. Рекомендуется установить Easy Effects через менеджер пакетов или Flatpak (com.github.wwmm.easyeffects)."
+        return info.get("installHint") or "Системный эквалайзер не найден."
     try:
-        subprocess.Popen(
-            info["cmd"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        subprocess.Popen(info["cmd"], **pc.detached_popen_kwargs())
         return f"Открываю {info['name']}"
     except Exception:
         return f"Не удалось открыть {info['name']}"
@@ -620,6 +596,8 @@ def _audio_output_state(force: bool = False) -> tuple[dict | None, dict[str, dic
         ok, cached = cache_get("audio_output", 3.0)
         if ok and isinstance(cached, list) and len(cached) == 2:
             return cached[0], cached[1]
+    if not shutil.which("pactl"):
+        return None
     rc, raw = run_cmd(["pactl", "list", "sinks"], timeout=1.5)
     if rc != 0:
         return None
@@ -1252,17 +1230,13 @@ def play_track_at(token: str, state: dict, idx: int, record_history: bool = True
         try:
             subprocess.Popen(
                 [
-                    sys.executable,
-                    os.path.abspath(__file__),
+                    *pc.self_command_prefix(os.path.abspath(__file__)),
                     "--fade-old", old_sock,
                     "--fade-new", new_sock,
                     "--fade-vol", str(target_pct),
                     "--fade-gen", fade_gen,
                 ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
+                **pc.detached_popen_kwargs(),
             )
         except Exception:
             mpv_ipc(["set_property", "volume", target_pct], sock=new_sock)
@@ -2059,10 +2033,7 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
 
 
 def daemon_socket_path() -> str:
-    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
-    if not os.path.isdir(base) or not os.access(base, os.W_OK):
-        base = "/tmp"
-    return os.path.join(base, f"ymusicd_{os.getuid()}.sock")
+    return pc.daemon_socket_path()
 
 
 def _daemon_connect(timeout: float = 0.4):
@@ -2085,11 +2056,8 @@ def _daemon_connect(timeout: float = 0.4):
 def _start_daemon() -> None:
     try:
         subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "--daemon"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
+            [*pc.self_command_prefix(os.path.abspath(__file__)), "--daemon"],
+            **pc.detached_popen_kwargs(),
         )
     except Exception as exc:
         diag("daemon_spawn_error", err=type(exc).__name__)
@@ -2152,10 +2120,11 @@ def run_daemon() -> None:
         fd = os.open(DAEMON_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
         daemon_lock = os.fdopen(fd, "r+")
         try:
-            os.chmod(DAEMON_LOCK_FILE, 0o600)
+            pc.chmod_safe(DAEMON_LOCK_FILE, 0o600)
         except Exception:
             pass
-        fcntl.flock(daemon_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not pc.lock_file(daemon_lock, blocking=False):
+            raise OSError("daemon lock busy")
     except Exception:
         diag("daemon_lock_busy")
         if daemon_lock is not None:
@@ -2177,7 +2146,7 @@ def run_daemon() -> None:
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(path)
         try:
-            os.chmod(path, 0o600)
+            pc.chmod_safe(path, 0o600)
         except Exception:
             pass
         server.listen(8)
@@ -2332,17 +2301,7 @@ def main() -> None:
         return
 
     if args.action == "open_url" and args.value:
-        try:
-            subprocess.Popen(
-                ["xdg-open", args.value],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            print(json.dumps({"ok": True}))
-        except Exception:
-            print(json.dumps({"ok": False}))
+        print(json.dumps({"ok": bool(pc.open_url(args.value))}))
         return
 
     if token:
@@ -2364,8 +2323,8 @@ def main() -> None:
     state = load_state()
     global ACTIVE_SOCK
     ACTIVE_SOCK = MPV_SOCKS[int(state.get("activeSlot", 0) or 0) % 2]
-    legacy_sock = f"/tmp/ymusic_mpv_{os.getuid()}.sock"
-    if os.path.exists(legacy_sock):
+    legacy_sock = f"/tmp/ymusic_mpv_{pc.current_uid()}.sock"
+    if pc.IS_LINUX and os.path.exists(legacy_sock):
         mpv_ipc(["quit"], sock=legacy_sock)
 
     if token:
