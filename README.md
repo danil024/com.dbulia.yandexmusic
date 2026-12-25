@@ -14,13 +14,13 @@
 
 ### Из готового пакета (рекомендуется)
 
-1. Скачайте `com.dbulia.yandexmusic-1.3.plasmoid` со страницы [релизов](https://github.com/danil024/com.dbulia.yandexmusic/releases).
+1. Скачайте `com.dbulia.yandexmusic-1.4.plasmoid` со страницы [релизов](https://github.com/danil024/com.dbulia.yandexmusic/releases).
 2. Установите или обновите:
 
 ```bash
-kpackagetool6 --type Plasma/Applet --install com.dbulia.yandexmusic-1.3.plasmoid
+kpackagetool6 --type Plasma/Applet --install com.dbulia.yandexmusic-1.4.plasmoid
 # если плазмоид уже установлен:
-kpackagetool6 --type Plasma/Applet --upgrade com.dbulia.yandexmusic-1.3.plasmoid
+kpackagetool6 --type Plasma/Applet --upgrade com.dbulia.yandexmusic-1.4.plasmoid
 ```
 
 3. Добавьте виджет на панель (или перезапустите `plasma-plasmashell`, если он уже был на панели).
@@ -33,7 +33,7 @@ kpackagetool6 --type Plasma/Applet --upgrade com.dbulia.yandexmusic-1.3.plasmoid
 git clone https://github.com/danil024/com.dbulia.yandexmusic.git
 cd com.dbulia.yandexmusic
 bash scripts/package.sh
-kpackagetool6 --type Plasma/Applet --install dist/com.dbulia.yandexmusic-1.3.plasmoid
+kpackagetool6 --type Plasma/Applet --install dist/com.dbulia.yandexmusic-1.4.plasmoid
 ```
 
 ## Кроссплатформенный виджет (Windows / macOS / Linux)
@@ -111,6 +111,7 @@ systemctl --user restart plasma-plasmashell.service
 
 ## История версий
 
+- **1.4** — исправлен возврат к предыдущему треку (кнопка работает с первого нажатия: в начало трека после 3 с или на предыдущий трек), восстановление истории переходов при ошибке запуска предыдущего трека
 - **1.3** — фоновый демон `ymusicd` (автопереход и мониторинг аудио независимо от UI, автозапуск), кэширование `pactl`/EQ/MPRIS и пул mpv IPC, защита от наложения запросов и отмена устаревших crossfade-воркеров, единая типографика и уведомления в верхней части плазмоида, акцентный цвет из настроек, синхронизация станции, исправления светлой темы, API-ошибок, MPRIS и обрезки истории, починка ротации диагностики
 - **1.2** — гибридный эквалайзер (параметрические пресеты mpv + системный эквалайзер с гибким детектом и OS-независимой подсказкой), исправление срыва воспроизведения при некорректных пресетах, защита автоперехода, инструкции в README
 - **1.1** — улучшение меню и поповеров, пауза при потере аудиоустройства и возобновление при его возвращении

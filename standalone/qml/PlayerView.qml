@@ -576,15 +576,13 @@ Item {
     }
 
     function handlePrevClick() {
-        var now = Date.now();
-        if (now - fullRep.lastPrevClickMs <= 450) {
-            fullRep.lastPrevClickMs = 0;
-            fullRep.rootItem.sendAction("previous");
-        } else {
-            fullRep.lastPrevClickMs = now;
+        var posSec = (fullRep.rootItem.positionUs || 0) / 1000000;
+        if (posSec > 3) {
             fullRep.rootItem.positionUs = 0;
             fullRep.rootItem.sendAction("seek", 0);
+            return;
         }
+        fullRep.rootItem.sendAction("previous");
     }
 
     function cyclePlayMode() {
@@ -964,7 +962,7 @@ Item {
                 padding: 0
                 onClicked: fullRep.handlePrevClick()
                 QQC2.ToolTip.visible: hovered
-                QQC2.ToolTip.text: "Сначала (2× — предыдущий)"
+                QQC2.ToolTip.text: "Предыдущий трек (в начало, если > 3 с)"
                 background: Rectangle {
                     radius: width / 2
                     color: parent.hovered ? "#20ffffff" : "transparent"

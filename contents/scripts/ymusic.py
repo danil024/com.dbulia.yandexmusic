@@ -1866,13 +1866,19 @@ def handle_standalone_action(action: str, value: str | None, token: str, downloa
 
     if action == "previous":
         queue = state.get("queue", [])
-        hist = state.get("history", [])
+        hist = list(state.get("history") or [])
+        original_hist = list(hist)
         while hist:
             prev_idx = hist.pop()
             if 0 <= prev_idx < len(queue) and prev_idx != state.get("index", 0):
                 state["history"] = hist
-                save_state(state)
-                return play_track_at(token, state, prev_idx, record_history=False)
+                err = play_track_at(token, state, prev_idx, record_history=False)
+                if err:
+                    # Restore history so the user can retry if playback failed before switch.
+                    state["history"] = original_hist
+                    save_state(state)
+                return err
+        state["history"] = hist
         cur_idx = state.get("index", 0)
         if cur_idx > 0:
             return play_track_at(token, state, cur_idx - 1, record_history=False)
